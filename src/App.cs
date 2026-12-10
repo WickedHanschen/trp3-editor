@@ -1,0 +1,2339 @@
+// TRP3 Editor - native WPF application.
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+
+[assembly: System.Reflection.AssemblyTitle("TRP3 Editor")]
+[assembly: System.Reflection.AssemblyProduct("TRP3 Editor")]
+[assembly: System.Reflection.AssemblyDescription("Editor for Total RP 3 profiles")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+
+namespace Trp3Editor
+{
+    public static class Program
+    {
+        public static string ShotFile, ShotProfile, SettingsOverride, ThemeOverride;
+        public static int ShotTab = -1;
+        public static bool ShotComp;   // --mode companions: start in companion mode
+
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            for (int i = 0; i + 1 < args.Length; i++)
+            {
+                if (args[i] == "--settings") SettingsOverride = args[++i];
+                else if (args[i] == "--shot") ShotFile = args[++i];
+                else if (args[i] == "--tab") ShotTab = int.Parse(args[++i]);
+                else if (args[i] == "--profile") ShotProfile = args[++i];
+                else if (args[i] == "--theme") ThemeOverride = args[++i];
+                else if (args[i] == "--mode") ShotComp = args[++i] == "companions";
+                else if (args[i] == "--theme-report") { File.WriteAllText(args[++i], Theme.ContrastReport()); return 0; }
+            }
+            System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+            Settings.InitPaths(SettingsOverride);
+            var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+            var st = Settings.Load();
+            if (ThemeOverride != null) { var parts = ThemeOverride.Split(':'); st.Theme = parts[0]; st.ThemeMode = parts.Length > 1 ? parts[1] : ""; }
+            Theme.Init(app, st.Theme, st.ThemeMode);
+            app.DispatcherUnhandledException += (s, e) =>
+            {
+                MessageBox.Show("Unexpected error (this operation did not write any file):\n\n" + e.Exception.Message, "TRP3 Editor", MessageBoxButton.OK, MessageBoxImage.Error);
+                e.Handled = true;
+            };
+            return app.Run(new MainWindow());
+        }
+    }
+
+    public sealed class MainWindow : Window
+    {
+        Settings S;
+        List<Install> installs = new List<Install>();
+        Install inst;
+        SavedFile file;
+        IconList icons;
+        List<KeyValuePair<int, string>> backgrounds;
+        TextBox aboutFocus;
+        readonly Dictionary<string, IconList> iconCache = new Dictionary<string, IconList>();
+        Profile cur;
+        bool wowOpen, suppress, staleShown;
+        bool comp;   // false = character profiles, true = companion profiles
+        Button btnChars, btnComps;
+        readonly Dictionary<string, Dictionary<string, string>> registerCache = new Dictionary<string, Dictionary<string, string>>();
+
+        /// <summary>The profiles of the current mode.</summary>
+        List<Profile> List { get { return file == null ? new List<Profile>() : comp ? file.Companions : file.Profiles; } }
+        string LastKey { get { return inst == null ? "" : inst.Key + (comp ? "|comp" : ""); } }
+
+        ComboBox cbInstall, cbProfile;
+        TextBlock wowText, dirtyText;
+        Button btnSave, btnUndo;
+        Border banner; TextBlock bannerText; StackPanel bannerButtons;
+        TabControl tabs;
+        StackPanel side;
+        readonly DispatcherTimer poll = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        readonly DispatcherTimer soon = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
+
+        static readonly string[] TabNames = { "Characteristics", "Traits", "Character", "Glances & style", "About", "Notes", "Checks" };
+        static readonly string[] CompTabNames = { "Profile", "Glances", "Links", "Checks" };
+
+        void SetTabs()
+        {
+            suppress = true;
+            tabs.Items.Clear();
+            foreach (var n in comp ? CompTabNames : TabNames) tabs.Items.Add(new TabItem { Header = n, Padding = new Thickness(12, 4, 12, 4) });
+            tabs.SelectedIndex = 0;
+            suppress = false;
+        }
+
+        void SetProfileMode(bool companions)
+        {
+            if (companions == comp) return;
+            comp = companions;
+            ShowModeButtons();
+            SetTabs();
+            if (file != null)
+            {
+                string saved;
+                var want = S.LastProfile.TryGetValue(LastKey, out saved) ? saved : null;
+                cur = List.FirstOrDefault(p => p.Id == want) ?? Sorted().FirstOrDefault();
+            }
+            RenderAll();
+        }
+
+        void ShowModeButtons()
+        {
+            foreach (var b in new[] { btnChars, btnComps })
+            {
+                bool on = (b == btnComps) == comp;
+                if (on) { b.Background = Theme.Sel; b.Foreground = Theme.Accent; b.BorderBrush = Theme.Accent; }
+                else { b.ClearValue(Control.BackgroundProperty); b.ClearValue(Control.ForegroundProperty); b.ClearValue(Control.BorderBrushProperty); }
+            }
+        }
+
+        public MainWindow()
+        {
+            S = Settings.Load();
+            Title = "TRP3 Editor";
+            Width = Math.Max(900, S.Width); Height = Math.Max(600, S.Height);
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            FontFamily = Theme.Body;
+            FontSize = Theme.BodySize;
+            Background = Theme.Bg; Foreground = Theme.Text;
+            BuildChrome();
+            soon.Tick += (s, e) => { soon.Stop(); RefreshHeaders(); RenderSide(); RefreshProfileLabels(); };
+            poll.Tick += (s, e) => Poll();
+            Loaded += (s, e) => Start();
+            Closing += OnClosing;
+        }
+
+        // ================================================================== layout
+        void BuildChrome()
+        {
+            var root = new DockPanel();
+            var top = new Border { Background = Theme.Panel, BorderBrush = Theme.Line, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(10, 7, 10, 7) };
+            var tg = new Grid();
+            tg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            tg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(4, GridUnitType.Star), MinWidth = 150, MaxWidth = 520 });
+            tg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            tg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            tg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var left = new StackPanel { Orientation = Orientation.Horizontal };
+            left.Children.Add(new TextBlock { Text = "TRP3 Editor", FontFamily = Theme.Head, FontSize = 19, Foreground = Ui.Accent, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) });
+            cbInstall = new ComboBox { Width = 165, Margin = new Thickness(0, 0, 8, 0), ToolTip = "Game version and account" };
+            cbInstall.SelectionChanged += (s, e) => { if (!suppress) OnInstallChanged(); };
+            cbProfile = new ComboBox { Margin = new Thickness(0, 0, 8, 0), ToolTip = "Profile" };
+            cbProfile.SelectionChanged += (s, e) =>
+            {
+                if (suppress) return;
+                var it = cbProfile.SelectedItem as ComboBoxItem;
+                if (it != null) SelectProfile((Profile)it.Tag);
+            };
+            left.Children.Add(cbInstall);
+            btnChars = Ui.Btn("Characters", () => SetProfileMode(false));
+            btnComps = Ui.Btn("Companions", () => SetProfileMode(true));
+            btnChars.Margin = new Thickness(0); btnComps.Margin = new Thickness(0, 0, 8, 0);
+            btnChars.ToolTip = "Character profiles"; btnComps.ToolTip = "Companion profiles (pets and mounts)";
+            left.Children.Add(btnChars); left.Children.Add(btnComps);
+            Grid.SetColumn(left, 0); tg.Children.Add(left);
+            Grid.SetColumn(cbProfile, 1); tg.Children.Add(cbProfile);
+            var mid = new StackPanel { Orientation = Orientation.Horizontal };
+            var btnNew = Ui.Btn("New…", NewProfile); btnNew.ToolTip = "New profile (character or companion, depending on the mode)";
+            mid.Children.Add(btnNew);
+            wowText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
+            mid.Children.Add(wowText);
+            Grid.SetColumn(mid, 2); tg.Children.Add(mid);
+            var right = new StackPanel { Orientation = Orientation.Horizontal };
+            dirtyText = new TextBlock { Foreground = Ui.Warn, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+            right.Children.Add(dirtyText);
+            btnUndo = Ui.Btn("Discard changes", UndoAll);
+            btnSave = Ui.Btn("Save", DoSave);
+            Ui.Primary(btnSave); btnSave.Padding = new Thickness(18, 3, 18, 3);
+            right.Children.Add(btnUndo);
+            right.Children.Add(btnSave);
+            var btnLight = Ui.Btn("Light", () => SetMode("light"));
+            var btnDark = Ui.Btn("Dark", () => SetMode("dark"));
+            btnLight.Margin = new Thickness(0); btnLight.ToolTip = "Light version of the theme"; btnDark.ToolTip = "Dark version of the theme";
+            Action showMode = () =>
+            {
+                foreach (var b in new[] { btnLight, btnDark })
+                {
+                    bool on = (b == btnDark) == Theme.Current.Dark;
+                    if (on) { b.Background = Theme.Sel; b.Foreground = Theme.Accent; b.BorderBrush = Theme.Accent; }
+                    else { b.ClearValue(Control.BackgroundProperty); b.ClearValue(Control.ForegroundProperty); b.ClearValue(Control.BorderBrushProperty); }
+                }
+            };
+            showMode(); Theme.Changed_ += showMode;
+            right.Children.Add(btnLight); right.Children.Add(btnDark);
+            Button btnTheme = null;
+            btnTheme = Ui.Btn("Theme ▾", () => ThemeMenu(btnTheme));
+            btnTheme.ToolTip = "Change the look of the editor";
+            right.Children.Add(btnTheme);
+            right.Children.Add(Ui.Btn("Settings", OpenSettings));
+            Grid.SetColumn(right, 4); tg.Children.Add(right);
+            top.Child = tg;
+            DockPanel.SetDock(top, Dock.Top);
+            root.Children.Add(top);
+
+            banner = new Border { Visibility = Visibility.Collapsed, Padding = new Thickness(12, 7, 12, 7), BorderThickness = new Thickness(0, 0, 0, 1) };
+            var bp = new DockPanel();
+            bannerButtons = new StackPanel { Orientation = Orientation.Horizontal };
+            DockPanel.SetDock(bannerButtons, Dock.Right);
+            bp.Children.Add(bannerButtons);
+            bannerText = new TextBlock { TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+            bp.Children.Add(bannerText);
+            banner.Child = bp;
+            DockPanel.SetDock(banner, Dock.Top);
+            root.Children.Add(banner);
+
+            side = new StackPanel { Margin = new Thickness(12) };
+            var sideScroll = new ScrollViewer { Content = side, Width = 270, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Background = Theme.Panel };
+            var sideBorder = new Border { BorderBrush = Theme.Line, BorderThickness = new Thickness(1, 0, 0, 0), Child = sideScroll };
+            DockPanel.SetDock(sideBorder, Dock.Right);
+            root.Children.Add(sideBorder);
+
+            tabs = new TabControl { Margin = new Thickness(10, 8, 10, 10), Background = Brushes.Transparent };
+            comp = Program.ShotComp;
+            SetTabs(); ShowModeButtons();
+            tabs.SelectionChanged += (s, e) => { if (e.Source == tabs && !suppress) RenderTab(); };
+            root.Children.Add(tabs);
+            Content = root;
+        }
+
+        void ShowBanner(string msg, bool err, params Tuple<string, Action>[] actions)
+        {
+            banner.Visibility = Visibility.Visible;
+            banner.Background = err ? Theme.BannerErr : Theme.BannerWarn;
+            banner.BorderBrush = err ? Ui.Err : Ui.Warn;
+            bannerText.Text = msg;
+            bannerButtons.Children.Clear();
+            foreach (var a in actions) bannerButtons.Children.Add(Ui.Btn(a.Item1, a.Item2, true));
+        }
+        void HideBanner() { banner.Visibility = Visibility.Collapsed; }
+
+        void SetMode(string mode)
+        {
+            Theme.Apply(Theme.Current.Key, mode);
+            S.Theme = Theme.Current.Key; S.ThemeMode = mode; S.Save();
+        }
+
+        void ThemeMenu(Button anchor)
+        {
+            var menu = new ContextMenu { PlacementTarget = anchor, Placement = PlacementMode.Bottom };
+            string group = null;
+            foreach (var t in Theme.Families)
+            {
+                if (group != null && t.Group != group)
+                    menu.Items.Add(new MenuItem { Header = t.Group == "class" ? "Class colors" : "", IsEnabled = false, FontFamily = Theme.Head, FontSize = 12.5, Margin = new Thickness(0, 6, 0, 0) });
+                group = t.Group;
+                var key = t.Key;
+                var mi = new MenuItem { Header = t.Name, IsChecked = Theme.Current.Key == key };
+                mi.Click += (s, e) => { Theme.Apply(key, Theme.Current.Dark ? "dark" : "light"); S.Theme = key; S.ThemeMode = Theme.Current.Dark ? "dark" : "light"; S.Save(); };
+                menu.Items.Add(mi);
+            }
+            menu.IsOpen = true;
+        }
+
+        // ================================================================== start, installations, loading
+        void Start()
+        {
+            if (string.IsNullOrEmpty(S.WowRoot) || !Directory.Exists(S.WowRoot))
+            {
+                var g = Wow.GuessRoot();
+                if (g != null) { S.WowRoot = g; S.Save(); }
+            }
+            if (Program.ShotTab >= 0) { suppress = true; tabs.SelectedIndex = Program.ShotTab; suppress = false; }
+            RefreshInstalls();
+            if (installs.Count == 0)
+            {
+                ShowBanner("No Total RP 3 profiles found. Choose your World of Warcraft folder in Settings.", true, Tuple.Create("Settings", (Action)OpenSettings));
+                RenderAll();
+            }
+            poll.Start();
+            if (Program.ShotFile != null) Dispatcher.BeginInvoke(new Action(TakeShot), DispatcherPriority.ApplicationIdle);
+        }
+
+        void RefreshInstalls()
+        {
+            installs = Wow.Discover(S.WowRoot);
+            suppress = true;
+            cbInstall.Items.Clear();
+            foreach (var i in installs) cbInstall.Items.Add(new ComboBoxItem { Content = i.ToString(), Tag = i, ToolTip = i.SvFile });
+            var sel = installs.FirstOrDefault(i => i.Key == S.Install) ?? installs.FirstOrDefault();
+            if (sel != null) cbInstall.SelectedIndex = installs.IndexOf(sel);
+            suppress = false;
+            if (sel != null) LoadInstall(sel, false);
+        }
+
+        void OnInstallChanged()
+        {
+            var it = cbInstall.SelectedItem as ComboBoxItem;
+            if (it == null) return;
+            var ni = (Install)it.Tag;
+            if (inst != null && ni.Key == inst.Key) return;
+            if (AnyDirty() && !Ui.Confirm(this, "You have unsaved changes. Switch game and lose them?"))
+            {
+                suppress = true; cbInstall.SelectedIndex = installs.FindIndex(x => x.Key == inst.Key); suppress = false;
+                return;
+            }
+            LoadInstall(ni, false);
+        }
+
+        void LoadInstall(Install ni, bool keepSel)
+        {
+            inst = ni;
+            S.Install = ni.Key; S.Save();
+            var keepId = keepSel && cur != null ? cur.Id : null;
+            file = null; cur = null; staleShown = false;
+            HideBanner();
+            try { file = TrpFile.Load(ni.SvFile); }
+            catch (Exception x)
+            {
+                ShowBanner("Cannot read " + ni.SvFile + ": " + x.Message, true);
+                RenderAll();
+                return;
+            }
+            icons = null;
+            if (ni.IconFile != null && !iconCache.TryGetValue(ni.IconFile, out icons))
+            {
+                try { icons = IconList.Load(ni.IconFile); iconCache[ni.IconFile] = icons; }
+                catch (Exception x) { icons = null; ShowBanner("Cannot read the icon list: " + x.Message, true); }
+            }
+            backgrounds = Trp.LoadBackgrounds(ni.Root, ni.FlavorDir);
+            string saved;
+            var wantId = keepId ?? (S.LastProfile.TryGetValue(LastKey, out saved) ? saved : null);
+            cur = List.FirstOrDefault(p => p.Id == wantId) ?? Sorted().FirstOrDefault();
+            if (Program.ShotProfile != null) cur = List.FirstOrDefault(p => p.Name == Program.ShotProfile) ?? cur;
+            var msgs = new List<string>();
+            if (file.ReadOnly != "") msgs.Add("The file is open read-only: " + file.ReadOnly + ".");
+            var bad = file.All.SelectMany(p => p.Blocks.Values.Where(b => b.Err != "").Select(b => p.Label + " / " + b.Key + ": " + b.Err)).ToList();
+            if (bad.Count > 0) msgs.Add("Some blocks cannot be edited: " + string.Join(" · ", bad));
+            if (ni.IconFile == null) msgs.Add("Total RP 3's icon list was not found for " + ni.FlavorName + ": icons are not checked.");
+            if (msgs.Count > 0) ShowBanner(string.Join("\n", msgs), file.ReadOnly != "" || bad.Count > 0);
+            wowOpen = Wow.IsRunning(ni.FlavorDir);
+            RenderAll();
+        }
+
+        IEnumerable<Profile> Sorted()
+        {
+            if (file == null) return Enumerable.Empty<Profile>();
+            Func<Profile, int> rank = p => p.Deleted ? 3 : p.IsNew ? 0 : (p.IsDefault || p.Name == "Default profile") ? 2 : 1;
+            return List.OrderBy(rank).ThenBy(p => p.Label, StringComparer.CurrentCultureIgnoreCase);
+        }
+
+        bool AnyDirty() { return file != null && (file.All.Any(p => p.Dirty) || file.Characters.Any(c => c.Dirty)); }
+
+        void SelectProfile(Profile p)
+        {
+            if (p == cur) return;
+            cur = p;
+            if (inst != null && p != null && !p.IsNew) { S.LastProfile[LastKey] = p.Id; S.Save(); }
+            RenderAll();
+        }
+
+        // ================================================================== polling (game running, file changed on disk)
+        void Poll()
+        {
+            if (inst == null) return;
+            bool w = Wow.IsRunning(inst.FlavorDir);
+            if (w != wowOpen) { wowOpen = w; UpdateDirty(); }
+            if (file != null && !staleShown && File.Exists(inst.SvFile) && TrpFile.MtimeOf(inst.SvFile) != file.Mtime)
+            {
+                staleShown = true;
+                ShowBanner("The file changed on disk since you opened it (WoW may have rewritten it when it closed).", false,
+                    Tuple.Create(AnyDirty() ? "Reload (lose my changes)" : "Reload from disk", (Action)(() =>
+                    {
+                        if (!AnyDirty() || Ui.Confirm(this, "Your unsaved changes will be lost. Reload?")) LoadInstall(inst, true);
+                    })));
+            }
+        }
+
+        // ================================================================== rendering
+        void RenderAll()
+        {
+            RefreshProfileCombo();
+            UpdateDirty();
+            RefreshHeaders();
+            RenderTab();
+            RenderSide();
+        }
+
+        string ProfileLabel(Profile p)
+        {
+            var label = p.Deleted ? "✕ " + p.Label + " (will be deleted)" : (p.Dirty ? "● " : "") + p.Label + (p.IsNew ? " (new, not saved)" : "");
+            if (p.Comp)
+            {
+                var links = LinkList(p);
+                if (links.Count > 0) label += "  —  " + string.Join(", ", links.Select(l => l.Value));
+                return label;
+            }
+            List<string> used;
+            if (file.Chars.TryGetValue(p.Id, out used) && used.Count > 0) label += "  —  " + string.Join(", ", used.Select(CharLabel));
+            return label;
+        }
+
+        /// <summary>The companions linked to a companion profile, as (ID, description).</summary>
+        static List<KeyValuePair<string, string>> LinkList(Profile p)
+        {
+            var o = new List<KeyValuePair<string, string>>();
+            if (p.Links == null) return o;
+            foreach (var it in p.Links.KeyedItems())
+            {
+                var id = Convert.ToString(it.Key, System.Globalization.CultureInfo.InvariantCulture);
+                var type = it.Val.Kind == LKind.Str ? it.Val.S : it.Val.Raw;
+                string d;
+                d = LinkTypeName(type) + " · " + (type == "MOUNT" ? "spell " + id : id);
+                o.Add(new KeyValuePair<string, string>(id, d));
+            }
+            return o;
+        }
+        static string CharLabel(string c) { int i = c.LastIndexOf('-'); return i > 0 ? c.Substring(0, i) + " (" + c.Substring(i + 1) + ")" : c; }
+
+        void RefreshProfileCombo()
+        {
+            suppress = true;
+            cbProfile.Items.Clear();
+            if (file != null)
+                foreach (var p in Sorted())
+                {
+                    var it = new ComboBoxItem { Content = ProfileLabel(p), Tag = p };
+                    cbProfile.Items.Add(it);
+                    if (p == cur) cbProfile.SelectedItem = it;
+                }
+            suppress = false;
+        }
+        void RefreshProfileLabels()
+        {
+            if (file == null) return;
+            foreach (ComboBoxItem it in cbProfile.Items) { var l = ProfileLabel((Profile)it.Tag); if ((string)it.Content != l) it.Content = l; }
+        }
+
+        void UpdateDirty()
+        {
+            int np = file == null ? 0 : file.All.Count(p => p.Dirty);
+            int nc = file == null ? 0 : file.Characters.Count(c => c.Dirty);
+            int n = np + nc;
+            var parts = new List<string>();
+            if (np > 0) parts.Add(np + (np == 1 ? " profile" : " profiles"));
+            if (nc > 0) parts.Add(nc + (nc == 1 ? " character's profile choice" : " characters' profile choices"));
+            dirtyText.Text = n == 0 ? "" : string.Join(" and ", parts) + " not saved";
+            if (file != null)
+            {
+                btnChars.Content = (file.Profiles.Any(p => p.Dirty) || nc > 0 || (file.AccountNotes != null && file.AccountNotes.Dirty) ? "● " : "") + "Characters";
+                btnComps.Content = (file.Companions.Any(p => p.Dirty) ? "● " : "") + "Companions";
+            }
+            btnSave.IsEnabled = n > 0 && file.ReadOnly == "" && !wowOpen;
+            btnSave.ToolTip = wowOpen ? "WoW " + inst.FlavorName + " is running: close it to save" : (file != null && file.ReadOnly != "") ? "The file is read-only" : n == 0 ? "No changes" : "Save the changes";
+            btnUndo.IsEnabled = n > 0;
+            wowText.Inlines.Clear();
+            if (inst == null) return;
+            wowText.Inlines.Add(new Run("● ") { Foreground = wowOpen ? Ui.Err : Ui.Ok });
+            wowText.Inlines.Add(new Run(inst.FlavorName + (wowOpen ? " running" : " closed")));
+            wowText.ToolTip = wowOpen ? "The game is running: saving is blocked until you close it." : "The game is closed: you can save.";
+        }
+
+        void Changed(bool rerender)
+        {
+            UpdateDirty();
+            if (rerender) RenderTab();
+            soon.Stop(); soon.Start();
+        }
+
+        void RefreshHeaders()
+        {
+            int n = cur == null ? 0 : Checker.Run(cur, icons).Count(c => c.Level != "info");
+            ((TabItem)tabs.Items[tabs.Items.Count - 1]).Header = n > 0 ? "Checks (" + n + ")" : "Checks";
+        }
+
+        void RenderTab()
+        {
+            var ti = tabs.SelectedItem as TabItem;
+            if (ti == null) { suppress = true; tabs.SelectedIndex = 0; suppress = false; ti = (TabItem)tabs.SelectedItem; }
+            foreach (TabItem t in tabs.Items) if (t != ti) t.Content = null;
+            var body = new StackPanel { Margin = new Thickness(2, 10, 6, 20) };
+            int idx = tabs.SelectedIndex;
+            if (cur == null)
+            {
+                if (file == null) body.Children.Add(Ui.T("No file open.", 0, false, Ui.Muted));
+                else if (comp && !file.HasCompanionList) body.Children.Add(Ui.T("This file has no companion list yet: log in once with Total RP 3 in this game version, then come back.", 0, false, Ui.Warn));
+                else if (comp)
+                {
+                    StackPanel ec; body.Children.Add(Ui.Card("Companion profiles", out ec));
+                    ec.Children.Add(Ui.T("There are no companion profiles yet. A companion profile gives a name, a title, glances and a description to a pet, a battle pet or a mount.", 0, false, Ui.Muted));
+                    var nb = Ui.Btn("New companion profile…", NewProfile); nb.HorizontalAlignment = HorizontalAlignment.Left; nb.Margin = new Thickness(0, 8, 0, 0);
+                    ec.Children.Add(nb);
+                }
+                else body.Children.Add(Ui.T("No profiles.", 0, false, Ui.Muted));
+            }
+            else if (cur.Deleted)
+            {
+                StackPanel dc; body.Children.Add(Ui.Card(cur.Label, out dc));
+                dc.Children.Add(Ui.T("This profile will be deleted when you save.", 0, true, Ui.Err));
+                var keep = Ui.Btn("Keep this profile", () => KeepProfile(cur)); keep.HorizontalAlignment = HorizontalAlignment.Left; keep.Margin = new Thickness(0, 8, 0, 0);
+                dc.Children.Add(keep);
+            }
+            else if (comp)
+            {
+                string need = new[] { "data", "PE", null, null }[idx];
+                var b = need == null ? null : cur.B(need);
+                if (need != null && b == null) body.Children.Add(Ui.T("This companion profile has no \"" + need + "\" block.", 0, false, Ui.Warn));
+                else if (b != null && b.Err != "") body.Children.Add(Ui.T("The \"" + need + "\" block cannot be edited: " + b.Err, 0, false, Ui.Err));
+                else
+                    switch (idx)
+                    {
+                        case 0: ti.Content = CompTabProfile(); return;
+                        case 1: GlanceEditor(body, b.Node, b.OrigNode, () => b.Node); break;
+                        case 2: CompTabLinks(body); break;
+                        case 3: TabChecks(body); break;
+                    }
+            }
+            else
+            {
+                string need = new[] { "characteristics", "characteristics", "character", "misc", "about", null, null }[idx];
+                var b = need == null ? null : cur.B(need);
+                if (need != null && b == null) body.Children.Add(Ui.T("This profile has no \"" + need + "\" block.", 0, false, Ui.Warn));
+                else if (b != null && b.Err != "") body.Children.Add(Ui.T("The \"" + need + "\" block cannot be edited: " + b.Err, 0, false, Ui.Err));
+                else
+                {
+                    switch (idx)
+                    {
+                        case 0: TabChars(body); break;
+                        case 1: TabTraits(body); break;
+                        case 2: TabCharacter(body); break;
+                        case 3: TabGlance(body); break;
+                        case 4: ti.Content = TabAbout(); return;
+                        case 5: TabNotes(body); break;
+                        case 6: TabChecks(body); break;
+                    }
+                }
+            }
+            ti.Content = new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        }
+
+        void RenderSide()
+        {
+            side.Children.Clear();
+            if (cur == null || file == null) return;
+            var p = cur;
+            Action<string, string> kv = (k, v) =>
+            {
+                side.Children.Add(Ui.Label(k));
+                side.Children.Add(new TextBlock { Text = v, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) });
+            };
+            var head = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
+            var iv = new IconView(44) { Margin = new Thickness(0, 0, 10, 0) };
+            var ic = p.Comp ? (p.Node("data") == null ? null : p.Node("data").GetStr("IC")) : p.CharStr("IC");
+            iv.Set(icons == null ? ic : icons.NameOf(ic), icons == null || icons.Exists(ic));
+            head.Children.Add(iv);
+            head.Children.Add(new TextBlock { Text = p.Label, FontSize = 15, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Width = 190 });
+            side.Children.Add(head);
+            kv("ID", p.Id + (p.IsNew ? "  (new, from " + p.SourceName + ")" : ""));
+            if (p.Comp)
+            {
+                var links = LinkList(p);
+                kv("Linked to", links.Count > 0 ? string.Join("\n", links.Select(l => l.Value)) : "— (see the Links tab)");
+            }
+            else
+            {
+                List<string> used;
+                kv("Used by", file.Chars.TryGetValue(p.Id, out used) && used.Count > 0 ? string.Join(", ", used.Select(CharLabel)) : "—");
+                var chg = file.Characters.Where(c => c.Dirty && (c.ProfileId == p.Id || c.OrigProfileId == p.Id)).ToList();
+                if (chg.Count > 0) side.Children.Add(new TextBlock { Text = "Not saved yet: " + string.Join(", ", chg.Select(c => CharLabel(c.Key) + (c.ProfileId == p.Id ? " (added)" : " (moved away)"))), TextWrapping = TextWrapping.Wrap, Foreground = Ui.Changed, FontSize = 12, Margin = new Thickness(0, -6, 0, 10) });
+            }
+            kv("Block versions (v)", string.Join("\n", p.Blocks.Values.Where(b => b.Versioned).Select(b =>
+                b.Key + ": " + Lua.FormatNum(b.OrigV) + (b.Dirty && !p.IsNew ? " → " + Lua.FormatNum(b.OrigV + 1) : ""))));
+            kv("File", inst.SvFile);
+            if (p.Name == "Default profile" || p.IsDefault)
+                side.Children.Add(new TextBlock { Text = "Default profile: TRP3 uses it for characters without a profile and rewrites its name, race, class and icon at every login.", TextWrapping = TextWrapping.Wrap, Foreground = Ui.Warn, Margin = new Thickness(0, 0, 0, 10) });
+            Action allProfiles = () =>
+            {
+                var gp = new StackPanel { Margin = new Thickness(0, 14, 0, 0) };
+                gp.Children.Add(Ui.Label("All " + inst.FlavorName + " profiles"));
+                Action<Button> addG = bt => { bt.HorizontalAlignment = HorizontalAlignment.Stretch; bt.Margin = new Thickness(0, 0, 0, 6); gp.Children.Add(bt); };
+                if (!comp) addG(Ui.Btn("Characters and profiles…", () => ChooseCharacters(p)));
+                addG(Ui.Btn("Import profiles…", ImportProfiles));
+                addG(Ui.Btn("Export all profiles…", () => ExportProfiles(file.Profiles.Concat(file.Companions).ToList(), "Export all profiles",
+                    "TRP3 profiles - " + inst.FlavorName + " - " + DateTime.Now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture))));
+                side.Children.Add(gp);
+            };
+            if (p.Deleted)
+            {
+                side.Children.Add(new TextBlock { Text = "This profile will be deleted when you save.", TextWrapping = TextWrapping.Wrap, Foreground = Ui.Err, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) });
+                side.Children.Add(Ui.Btn("Keep this profile", () => KeepProfile(p)));
+                allProfiles();
+                return;
+            }
+            var acts = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
+            Action<Button> addAct = bt => { bt.HorizontalAlignment = HorizontalAlignment.Stretch; bt.Margin = new Thickness(0, 0, 0, 6); acts.Children.Add(bt); };
+            if (!p.IsNew) addAct(Ui.Btn("Duplicate profile…", DuplicateProfile));
+            var del = Ui.Btn(p.IsNew ? "Delete this new profile" : "Delete profile…", () => DeleteProfile(p));
+            if (p.IsDefault) { del.IsEnabled = false; del.ToolTip = "The default profile cannot be deleted"; }
+            addAct(del);
+            if (p.Dirty && !p.IsNew) addAct(Ui.Btn("Discard changes to this profile", () => ResetProfile(p)));
+            addAct(Ui.Btn("Export this profile…", () => ExportProfiles(new List<Profile> { p }, "Export profile", "TRP3 - " + p.Label)));
+            side.Children.Add(acts);
+            allProfiles();
+        }
+
+        // ================================================================== field widgets
+        FrameworkElement TextField(string label, Func<string> get, Action<string> set, string orig, bool multi = false, int rows = 3, string hint = null, double width = 300)
+        {
+            var sp = new StackPanel { Width = width, Margin = new Thickness(0, 0, 14, 10) };
+            if (!double.IsNaN(width)) sp.HorizontalAlignment = HorizontalAlignment.Left;
+            if (label != null) sp.Children.Add(Ui.Label(label));
+            var tb = new TextBox { Text = get() ?? "", Padding = new Thickness(3, 2, 3, 2) };
+            System.Windows.Automation.AutomationProperties.SetName(tb, label ?? "");
+            if (multi)
+            {
+                tb.AcceptsReturn = true; tb.TextWrapping = TextWrapping.Wrap;
+                tb.MinHeight = 18 * rows + 6; tb.MaxHeight = 400;
+                tb.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            }
+            Action mark = () => { var changed = orig != null && Norm(tb.Text) != orig; tb.BorderBrush = changed ? Ui.Changed : Ui.Normal; tb.BorderThickness = new Thickness(changed ? 2 : 1); };
+            mark();
+            tb.TextChanged += (s, e) => { set(Norm(tb.Text)); mark(); Changed(false); };
+            sp.Children.Add(tb);
+            if (hint != null) sp.Children.Add(new TextBlock { Text = hint, Foreground = Ui.Muted, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) });
+            return sp;
+        }
+        static string Norm(string s) { return (s ?? "").Replace("\r\n", "\n").Replace('\r', '\n'); }
+
+        /// <summary>Icon field: preview, text box, picker. mode "name" stores the icon name, "id" the file ID.</summary>
+        FrameworkElement IconField(string value, string mode, Action<string> onChange, string orig = null, double boxWidth = 200)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            var iv = new IconView(28) { Margin = new Thickness(0, 0, 6, 0) };
+            var tb = new TextBox { Text = value ?? "", Width = boxWidth, Padding = new Thickness(3, 2, 3, 2), VerticalAlignment = VerticalAlignment.Center };
+            Action<string> refresh = v =>
+            {
+                bool known = icons == null || string.IsNullOrEmpty(v) || icons.Exists(v);
+                iv.Set(icons == null ? v : icons.NameOf(v), known);
+                tb.ToolTip = known ? (mode == "id" && icons != null ? icons.NameOf(v) : null) : "This icon is not in the " + (inst == null ? "game's" : inst.FlavorName) + " icon list";
+                tb.Foreground = known ? Theme.Text : Ui.Err;
+                bool ch = orig != null && v != orig;
+                tb.BorderBrush = ch ? Ui.Changed : Ui.Normal; tb.BorderThickness = new Thickness(ch ? 2 : 1);
+            };
+            refresh(value);
+            tb.TextChanged += (s, e) => { var v = tb.Text.Trim(); onChange(v); refresh(v); Changed(false); };
+            row.Children.Add(iv);
+            row.Children.Add(tb);
+            var pick = Ui.Btn("Browse…", () =>
+            {
+                var v = IconPicker(mode, tb.Text);
+                if (v != null) tb.Text = v;
+            }, true);
+            pick.Margin = new Thickness(6, 0, 0, 0);
+            row.Children.Add(pick);
+            return row;
+        }
+
+        FrameworkElement ColorField(string label, LNode n, string key, string orig, bool removeEmpty = false)
+        {
+            var sp = new StackPanel { Width = 300, Margin = new Thickness(0, 0, 14, 10) };
+            sp.Children.Add(Ui.Label(label));
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            var sw = new Border { Width = 24, Height = 24, BorderBrush = Theme.Line, BorderThickness = new Thickness(1), Margin = new Thickness(0, 0, 6, 0), CornerRadius = new CornerRadius(3) };
+            var tb = new TextBox { Text = n.GetStr(key) ?? "", Width = 90, Padding = new Thickness(3, 2, 3, 2), VerticalAlignment = VerticalAlignment.Center };
+            Action upd = () =>
+            {
+                var v = tb.Text.Trim().TrimStart('#');
+                sw.Background = Regex.IsMatch(v, "^[0-9a-fA-F]{6}$") ? SafeBrush(v) : Brushes.Transparent;
+                bool ch = v != (orig ?? "");
+                tb.BorderBrush = ch ? Ui.Changed : Ui.Normal; tb.BorderThickness = new Thickness(ch ? 2 : 1);
+            };
+            upd();
+            tb.TextChanged += (s, e) =>
+            {
+                var v = tb.Text.Trim().TrimStart('#');
+                if (v == "" && removeEmpty) n.Remove(key); else n.SetStr(key, v);
+                upd(); Changed(false);
+            };
+            row.Children.Add(sw); row.Children.Add(tb);
+            var pick = Ui.Btn("Pick…", () =>
+            {
+                using (var d = new System.Windows.Forms.ColorDialog { FullOpen = true })
+                {
+                    int rgb; if (int.TryParse(tb.Text.Trim(), System.Globalization.NumberStyles.HexNumber, null, out rgb)) d.Color = System.Drawing.Color.FromArgb((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
+                    if (d.ShowDialog() == System.Windows.Forms.DialogResult.OK) tb.Text = d.Color.R.ToString("x2") + d.Color.G.ToString("x2") + d.Color.B.ToString("x2");
+                }
+            }, true);
+            pick.Margin = new Thickness(6, 0, 0, 0);
+            row.Children.Add(pick);
+            sp.Children.Add(row);
+            return sp;
+        }
+
+        FrameworkElement NumCombo(string label, LNode n, LNode o, string key, Dictionary<int, string> opts, Action after = null)
+        {
+            var sp = new StackPanel { Width = 300, Margin = new Thickness(0, 0, 14, 10) };
+            sp.Children.Add(Ui.Label(label));
+            var cb = new ComboBox();
+            System.Windows.Automation.AutomationProperties.SetName(cb, label);
+            var v = n.GetNum(key);
+            var vals = opts.Keys.ToList();
+            if (v != null && !vals.Contains((int)v.Value)) vals.Add((int)v.Value);
+            if (v == null) cb.Items.Add(new ComboBoxItem { Content = "(not set)", Tag = null, IsEnabled = false });
+            foreach (var x in vals)
+            {
+                string l; var it = new ComboBoxItem { Content = opts.TryGetValue(x, out l) ? l : "value " + x, Tag = x };
+                cb.Items.Add(it);
+                if (v != null && x == (int)v.Value) cb.SelectedItem = it;
+            }
+            if (v == null) cb.SelectedIndex = 0;
+            Action mark = () => { var ch = n.GetNum(key) != (o == null ? null : o.GetNum(key)); cb.BorderBrush = ch ? Ui.Changed : Ui.Normal; cb.BorderThickness = new Thickness(ch ? 2 : 1); };
+            mark();
+            cb.SelectionChanged += (s, e) =>
+            {
+                var it = cb.SelectedItem as ComboBoxItem;
+                if (it == null || it.Tag == null) return;
+                n.SetNum(key, (int)it.Tag); mark(); Changed(false);
+                if (after != null) Dispatcher.BeginInvoke(after);
+            };
+            sp.Children.Add(cb);
+            return sp;
+        }
+
+        static WrapPanel Wrap() { return new WrapPanel { Orientation = Orientation.Horizontal }; }
+
+        // ================================================================== tab: characteristics
+        void TabChars(StackPanel body)
+        {
+            var p = cur; var b = p.B("characteristics"); var n = b.Node; var o = b.OrigNode;
+            if (p.NameLine >= 0)
+            {
+                StackPanel c1; body.Children.Add(Ui.Card("Profile", out c1));
+                var w0 = Wrap();
+                w0.Children.Add(TextField("Profile name", () => p.Name, v => { p.Name = v; }, p.IsNew ? null : p.OrigName));
+                var useFn = Ui.Btn("Use first + last name", () => { p.Name = Trp.FullName(p); Changed(true); RefreshProfileLabels(); });
+                useFn.VerticalAlignment = VerticalAlignment.Bottom; useFn.Margin = new Thickness(0, 0, 0, 10);
+                w0.Children.Add(useFn);
+                c1.Children.Add(w0);
+            }
+
+            StackPanel c2; body.Children.Add(Ui.Card("Characteristics", out c2));
+            var w = Wrap();
+            foreach (var f in Trp.CharFields)
+            {
+                var k = f[0];
+                w.Children.Add(TextField(f[1] + " · " + k, () => n.GetStr(k) ?? "", v => n.SetStr(k, v), o.GetStr(k) ?? ""));
+            }
+            w.Children.Add(ColorField("Eye color (hex) · EH", n, "EH", o.GetStr("EH")));
+            w.Children.Add(ColorField("Name color (hex) · CH", n, "CH", o.GetStr("CH")));
+            var icw = new StackPanel { Width = 300, Margin = new Thickness(0, 0, 14, 10) };
+            icw.Children.Add(Ui.Label("Profile icon · IC"));
+            icw.Children.Add(IconField(n.GetStr("IC"), "name", v => n.SetStr("IC", v), o.GetStr("IC")));
+            w.Children.Add(icw);
+            w.Children.Add(NumCombo("Relationship status · RS", n, o, "RS", new Dictionary<int, string> { { 0, "0 = Not specified" }, { 1, "1 = Single" }, { 2, "2 = Taken" }, { 3, "3 = Married" }, { 4, "4 = Divorced" }, { 5, "5 = Widowed" } }));
+            c2.Children.Add(w);
+            var known = new HashSet<string> { "MI", "PS", "v", "IC", "EH", "CH", "RS" };
+            foreach (var f in Trp.CharFields) known.Add(f[0]);
+            var extra = n.KeyedItems().Where(i => !(i.Key is string) || !known.Contains((string)i.Key)).Select(i => Convert.ToString(i.Key)).ToList();
+            if (extra.Count > 0) c2.Children.Add(Ui.T("Other fields in this block (kept as they are): " + string.Join(", ", extra), 11.5, false, Ui.Muted));
+
+            // additional information (MI)
+            StackPanel c3; body.Children.Add(Ui.Card("Additional information", out c3));
+            var mi = n.Get("MI");
+            var rows = mi == null ? new List<LItem>() : mi.ArrayItems();
+            if (rows.Count == 0) c3.Children.Add(Ui.T("No additional information.", 0, false, Ui.Muted));
+            else
+            {
+                var hg = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+                foreach (var wd in new[] { 70.0, 170, 300, 0, 110 }) hg.ColumnDefinitions.Add(new ColumnDefinition { Width = wd == 0 ? new GridLength(1, GridUnitType.Star) : new GridLength(wd) });
+                var heads = new[] { "Type ID", "Name", "Icon", "Value" };
+                for (int i = 0; i < heads.Length; i++) { var t = Ui.Label(heads[i]); Grid.SetColumn(t, i); hg.Children.Add(t); }
+                c3.Children.Add(hg);
+            }
+            for (int idx = 0; idx < rows.Count; idx++)
+            {
+                var it = rows[idx]; var e = it.Val; int i0 = idx;
+                if (!e.IsTable) continue;
+                var g = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+                foreach (var wd in new[] { 70.0, 170, 300, 0, 110 }) g.ColumnDefinitions.Add(new ColumnDefinition { Width = wd == 0 ? new GridLength(1, GridUnitType.Star) : new GridLength(wd) });
+                var id = new TextBox { Text = e.GetStr("ID") ?? "", ToolTip = "Type ID (1 = custom)", Margin = new Thickness(0, 0, 6, 0), Padding = new Thickness(3, 2, 3, 2), VerticalAlignment = VerticalAlignment.Top };
+                id.TextChanged += (s, ev) =>
+                {
+                    var tx = id.Text.Trim(); long d;
+                    bool okId = Regex.IsMatch(tx, "^\\d{1,9}$") && long.TryParse(tx, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out d);
+                    id.BorderBrush = okId ? Ui.Normal : Ui.Err; id.BorderThickness = new Thickness(okId ? 1 : 2);
+                    id.ToolTip = okId ? "Type ID (1 = custom)" : "Type a whole number (1 = custom). This value is not saved until it is valid.";
+                    if (okId) { e.SetNum("ID", double.Parse(tx, System.Globalization.CultureInfo.InvariantCulture)); Changed(false); }
+                };
+                var na = new TextBox { Text = e.GetStr("NA") ?? "", ToolTip = "Name", Margin = new Thickness(0, 0, 6, 0), Padding = new Thickness(3, 2, 3, 2), VerticalAlignment = VerticalAlignment.Top };
+                na.TextChanged += (s, ev) => { e.SetStr("NA", na.Text); Changed(false); };
+                var icf = IconField(e.GetStr("IC"), "name", v => e.SetStr("IC", v), null, 175);
+                icf.Margin = new Thickness(0, 0, 6, 0);
+                var va = new TextBox { Text = e.GetStr("VA") ?? "", ToolTip = "Value", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 40, Padding = new Thickness(3, 2, 3, 2), Margin = new Thickness(0, 0, 6, 0) };
+                va.TextChanged += (s, ev) => { e.SetStr("VA", Norm(va.Text)); Changed(false); };
+                Action<int> move = d =>
+                {
+                    var all = mi.Items; int a = all.IndexOf(it), z = all.IndexOf(rows[i0 + d]);
+                    var t = all[a]; all[a] = all[z]; all[z] = t; Changed(true);
+                };
+                var btns = Ui.Row(Ui.Btn("↑", () => move(-1), true), Ui.Btn("↓", () => move(1), true), Ui.Btn("✕", () => { mi.Items.Remove(it); Changed(true); }, true));
+                ((Button)btns.Children[0]).IsEnabled = i0 > 0; ((Button)btns.Children[1]).IsEnabled = i0 < rows.Count - 1;
+                ((Button)btns.Children[0]).ToolTip = "Move up"; ((Button)btns.Children[1]).ToolTip = "Move down"; ((Button)btns.Children[2]).ToolTip = "Remove";
+                btns.VerticalAlignment = VerticalAlignment.Top;
+                var cols = new FrameworkElement[] { id, na, icf, va, btns };
+                for (int ci = 0; ci < cols.Length; ci++) { Grid.SetColumn(cols[ci], ci); g.Children.Add(cols[ci]); }
+                c3.Children.Add(g);
+            }
+            var presets = new[] {
+                new object[] { "Custom", 1, "", "inv_misc_questionmark" },
+                new object[] { "Motto", 4, "Motto", "inv_inscription_scrollofwisdom_01" },
+                new object[] { "Pronouns", 7, "Pronouns", "vas_namechange" },
+            };
+            var addRow = Ui.Row(new TextBlock { Text = "Add:", Foreground = Ui.Muted, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+            foreach (var pr in presets)
+            {
+                var pr0 = pr;
+                addRow.Children.Add(Ui.Btn((string)pr0[0], () =>
+                {
+                    if (mi == null) { mi = LNode.Table(); n.Set("MI", mi); }
+                    mi.Items.Add(new LItem { Val = LNode.Make("ID", (int)pr0[1], "NA", (string)pr0[2], "IC", (string)pr0[3], "VA", "") });
+                    Changed(true);
+                }, true));
+            }
+            c3.Children.Add(addRow);
+        }
+
+        // ================================================================== tab: traits
+        void TabTraits(StackPanel body)
+        {
+            var p = cur; var n = p.Chars;
+            var ps = n.Get("PS");
+            var rows = ps == null ? new List<LItem>() : ps.ArrayItems().Where(i => i.Val.IsTable).ToList();
+            StackPanel c; body.Children.Add(Ui.Card("Personality traits (" + rows.Count + ")", out c));
+            c.Children.Add(Ui.T("The value (V2, 0 to 20) is the number of points on the LEFT trait. Move the slider towards the trait that dominates.", 12, false, Ui.Muted));
+            for (int idx = 0; idx < rows.Count; idx++)
+            {
+                var it = rows[idx]; var e = it.Val; int i0 = idx;
+                var t = Trp.TraitOf(e);
+                var custom = e.GetNum("ID") == null;
+                StackPanel bx;
+                var card = Ui.Card(null, out bx);
+                card.Background = Theme.Panel; card.Margin = new Thickness(0, 8, 0, 0);
+                var cb = new ComboBox { Width = 300, Margin = new Thickness(8, 0, 8, 0) };
+                foreach (var kv in Trp.Builtin) cb.Items.Add(new ComboBoxItem { Content = kv.Value.Left + " / " + kv.Value.Right, Tag = "b:" + kv.Key });
+                cb.Items.Add(new ComboBoxItem { Content = "Custom (your own names and icons)", Tag = "c" });
+                var key = custom ? "c" : "b:" + (int)e.GetNum("ID").Value;
+                foreach (ComboBoxItem ci in cb.Items) if ((string)ci.Tag == key) cb.SelectedItem = ci;
+                cb.SelectionChanged += (s, ev) =>
+                {
+                    var tag = (string)((ComboBoxItem)cb.SelectedItem).Tag;
+                    double v2 = e.GetNum("V2") ?? 10;
+                    it.Val = tag.StartsWith("b:")
+                        ? LNode.Make("ID", double.Parse(tag.Substring(2)), "V2", v2)
+                        : LNode.Make("LT", t.Left, "LI", t.LeftIcon ?? "", "RT", t.Right, "RI", t.RightIcon ?? "", "V2", v2);
+                    Changed(true);
+                };
+                Action<int> move = d =>
+                {
+                    var all = ps.Items; int a = all.IndexOf(it), z = all.IndexOf(rows[i0 + d]);
+                    var tmp = all[a]; all[a] = all[z]; all[z] = tmp; Changed(true);
+                };
+                var head = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+                var btns = Ui.Row(Ui.Btn("↑", () => move(-1), true), Ui.Btn("↓", () => move(1), true), Ui.Btn("Remove", () => { ps.Items.Remove(it); Changed(true); }, true));
+                ((Button)btns.Children[0]).IsEnabled = i0 > 0; ((Button)btns.Children[1]).IsEnabled = i0 < rows.Count - 1;
+                DockPanel.SetDock(btns, Dock.Right); head.Children.Add(btns);
+                head.Children.Add(Ui.Row(new TextBlock { Text = "#" + (i0 + 1), FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center }, cb));
+                bx.Children.Add(head);
+
+                double v0 = e.GetNum("V2") ?? 10;
+                var g = new Grid();
+                foreach (var wd in new[] { 34.0, 120, 0, 120, 34 }) g.ColumnDefinitions.Add(new ColumnDefinition { Width = wd == 0 ? new GridLength(1, GridUnitType.Star) : new GridLength(wd) });
+                Func<string, IconView> icv = x => { var v = new IconView(28); bool k = icons == null || icons.Exists(x); v.Set(icons == null ? x : icons.NameOf(x), k); return v; };
+                var sl = new Slider { Minimum = 0, Maximum = 20, TickFrequency = 1, IsSnapToTickEnabled = true, TickPlacement = TickPlacement.BottomRight, Value = 20 - v0, Margin = new Thickness(8, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+                var val = new TextBlock { HorizontalAlignment = HorizontalAlignment.Center, Foreground = Ui.Muted, FontSize = 12, Margin = new Thickness(0, 4, 0, 0) };
+                Action showVal = () => { var v2 = 20 - (int)sl.Value; val.Text = t.Left + " " + v2 + "  ·  " + (20 - v2) + " " + t.Right; };
+                showVal();
+                sl.ValueChanged += (s, ev) => { e.SetNum("V2", 20 - (int)sl.Value); showVal(); Changed(false); };
+                var els = new FrameworkElement[] { icv(t.LeftIcon), new TextBlock { Text = t.Left, TextAlignment = TextAlignment.Right, VerticalAlignment = VerticalAlignment.Center }, sl, new TextBlock { Text = t.Right, VerticalAlignment = VerticalAlignment.Center }, icv(t.RightIcon) };
+                for (int ci = 0; ci < els.Length; ci++) { Grid.SetColumn(els[ci], ci); g.Children.Add(els[ci]); }
+                bx.Children.Add(g);
+                bx.Children.Add(val);
+                if (custom)
+                {
+                    var w = Wrap(); w.Margin = new Thickness(0, 8, 0, 0);
+                    w.Children.Add(TextField("Left trait", () => e.GetStr("LT") ?? "", v => e.SetStr("LT", v), null, width: 220));
+                    var li = new StackPanel { Margin = new Thickness(0, 0, 14, 10) }; li.Children.Add(Ui.Label("Left icon (file ID)")); li.Children.Add(IconField(e.GetStr("LI"), "id", v => e.SetStr("LI", v)));
+                    w.Children.Add(li);
+                    w.Children.Add(TextField("Right trait", () => e.GetStr("RT") ?? "", v => e.SetStr("RT", v), null, width: 220));
+                    var ri = new StackPanel { Margin = new Thickness(0, 0, 14, 10) }; ri.Children.Add(Ui.Label("Right icon (file ID)")); ri.Children.Add(IconField(e.GetStr("RI"), "id", v => e.SetStr("RI", v)));
+                    w.Children.Add(ri);
+                    bx.Children.Add(w);
+                    var rf = Ui.Btn("Refresh preview", () => Changed(true), true); rf.HorizontalAlignment = HorizontalAlignment.Left;
+                    bx.Children.Add(rf);
+                }
+                c.Children.Add(card);
+            }
+            var add = Ui.Btn("+ Add trait", () =>
+            {
+                if (ps == null) { ps = LNode.Table(); n.Set("PS", ps); }
+                ps.Items.Add(new LItem { Val = LNode.Make("ID", 1, "V2", 10) });
+                Changed(true);
+            });
+            add.Margin = new Thickness(0, 10, 0, 0); add.HorizontalAlignment = HorizontalAlignment.Left;
+            c.Children.Add(add);
+        }
+
+        // ================================================================== tab: character
+        void TabCharacter(StackPanel body)
+        {
+            var p = cur; var b = p.B("character"); var n = b.Node; var o = b.OrigNode;
+            StackPanel c; body.Children.Add(Ui.Card("Character status", out c));
+            var w = Wrap();
+            w.Children.Add(NumCombo("Walk-up friendly · WU", n, o, "WU", new Dictionary<int, string> { { 2, "2 = Yes" }, { 1, "1 = No" } }));
+            w.Children.Add(NumCombo("Roleplay status · RP", n, o, "RP", new Dictionary<int, string> { { 1, "1 = In character" }, { 2, "2 = Out of character" } }));
+            c.Children.Add(w);
+            c.Children.Add(TextField("Currently · CU", () => n.GetStr("CU") ?? "", v => n.SetStr("CU", v), o.GetStr("CU") ?? "", true, 3, null, double.NaN));
+            c.Children.Add(TextField("OOC information · CO", () => n.GetStr("CO") ?? "", v => n.SetStr("CO", v), o.GetStr("CO") ?? "", true, 7, null, double.NaN));
+        }
+
+        // ================================================================== tab: glances
+        // Roleplay style (misc.ST): the values are Total RP 3's own and are sent to other players as they are
+        static readonly string[][] StyleFields = {
+            new[] { "2", "Accept character injury", "Is this player comfortable with their character getting injured?" },
+            new[] { "3", "Accept character death", "Is this player comfortable with their character dying?" },
+            new[] { "4", "Accept character romance", "Is this player comfortable with their character being romanced?" },
+            new[] { "7", "Accept criminal activity", "Is this player comfortable with their character being subjected to criminal activity, such as being mugged?" },
+            new[] { "8", "Accept loss of control", "Is this player comfortable with their character being temporarily imprisoned or mind controlled?" },
+            new[] { "6", "Guild membership", "The roleplay status of this player's membership in their guild." },
+        };
+        static readonly int[] StyleOrder = { 0, 2, 3, 1 };
+        static readonly Dictionary<int, string> StyleValues = new Dictionary<int, string> { { 0, "Do not show" }, { 2, "No" }, { 3, "With player permission" }, { 1, "Yes" } };
+        static readonly int[] GuildOrder = { 0, 2, 1 };
+        static readonly Dictionary<int, string> GuildValues = new Dictionary<int, string> { { 0, "Do not show" }, { 2, "OOC membership" }, { 1, "IC membership" } };
+
+        void TabGlance(StackPanel body)
+        {
+            var p = cur; var b = p.B("misc"); var n = b.Node; var o = b.OrigNode;
+
+            StackPanel sc; body.Children.Add(Ui.Card("Roleplay style", out sc));
+            sc.Children.Add(Ui.T("Shown to other players on your profile's Miscellaneous page. \"Do not show\" hides the line.", 12, false, Ui.Muted));
+            var g = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(250) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(260) });
+            var ost = o.Get("ST");
+            for (int i = 0; i < StyleFields.Length; i++)
+            {
+                var f = StyleFields[i]; var key = f[0]; bool guild = key == "6";
+                g.RowDefinitions.Add(new RowDefinition());
+                var lab = new TextBlock { Text = f[1], VerticalAlignment = VerticalAlignment.Center, ToolTip = f[2], Margin = new Thickness(0, 0, 10, 6) };
+                var cb = new ComboBox { Margin = new Thickness(0, 0, 0, 6), ToolTip = f[2] };
+                System.Windows.Automation.AutomationProperties.SetName(cb, f[1]);
+                var st0 = n.Get("ST");
+                double? v = st0 == null ? null : st0.GetNum(key);
+                double? ov = ost == null ? null : ost.GetNum(key);
+                var order = guild ? GuildOrder : StyleOrder; var names = guild ? GuildValues : StyleValues;
+                var vals = order.ToList();
+                if (v != null && !vals.Contains((int)v.Value)) vals.Add((int)v.Value);
+                foreach (var x in vals)
+                {
+                    string l; var it = new ComboBoxItem { Content = names.TryGetValue(x, out l) ? l : "value " + x, Tag = x };
+                    cb.Items.Add(it);
+                    if ((int)(v ?? 0) == x) cb.SelectedItem = it;
+                }
+                Action mark = () =>
+                {
+                    var s0 = n.Get("ST"); var now = s0 == null ? null : s0.GetNum(key);
+                    bool ch = (now ?? 0) != (ov ?? 0);
+                    cb.BorderBrush = ch ? Ui.Changed : Ui.Normal; cb.BorderThickness = new Thickness(ch ? 2 : 1);
+                };
+                mark();
+                cb.SelectionChanged += (s, e) =>
+                {
+                    var it = cb.SelectedItem as ComboBoxItem;
+                    if (it == null) return;
+                    var st = n.Get("ST");
+                    if (st == null || !st.IsTable) { st = LNode.Table(); n.Set("ST", st); }
+                    if ((int)it.Tag == (int)(st.GetNum(key) ?? -1)) return;
+                    if (st.GetNum(key) == null && (int)it.Tag == 0 && ov == null) return;   // nothing to write
+                    st.SetNum(key, (int)it.Tag); mark(); Changed(false);
+                };
+                Grid.SetRow(lab, i); Grid.SetRow(cb, i); Grid.SetColumn(cb, 1);
+                g.Children.Add(lab); g.Children.Add(cb);
+            }
+            sc.Children.Add(g);
+
+            GlanceEditor(body, n.Get("PE"), o.Get("PE"), () =>
+            {
+                var pe = n.Get("PE");
+                if (pe == null) { pe = LNode.Table(); n.Set("PE", pe); }
+                return pe;
+            });
+        }
+
+        /// <summary>The five "At first glance" slots. pe may be null; ensure creates it.</summary>
+        void GlanceEditor(StackPanel body, LNode pe, LNode ope, Func<LNode> ensure)
+        {
+            var keys = new List<string> { "1", "2", "3", "4", "5" };
+            if (pe != null) foreach (var it in pe.KeyedItems().Where(i => i.Val.IsTable)) { var k = Convert.ToString(it.Key); if (!keys.Contains(k)) keys.Add(k); }
+            int active = pe == null ? 0 : pe.KeyedItems().Count(i => i.Val.IsTable && i.Val.GetBool("AC") == true);
+            var head = Ui.T("At first glance · active slots: " + active + " of 5.", 0, false, Ui.Muted); head.Margin = new Thickness(0, 10, 0, 0);
+            body.Children.Add(head);
+            foreach (var k in keys)
+            {
+                var k0 = k;
+                var e = pe == null ? null : pe.Get(k);
+                var oe = ope == null ? null : ope.Get(k);
+                StackPanel c; var card = Ui.Card("Glance " + k, out c); card.Margin = new Thickness(0, 8, 0, 0);
+                body.Children.Add(card);
+                if (e == null || !e.IsTable)
+                {
+                    var bt = Ui.Btn("Create this slot", () =>
+                    {
+                        ensure().Set(k0, LNode.Make("AC", true, "TI", "", "IC", "inv_misc_questionmark", "TX", ""));
+                        Changed(true);
+                    }, true);
+                    bt.HorizontalAlignment = HorizontalAlignment.Left;
+                    c.Children.Add(bt);
+                    continue;
+                }
+                var ac = new CheckBox { Content = "Active", IsChecked = e.GetBool("AC") == true, Margin = new Thickness(0, 0, 0, 8) };
+                ac.Checked += (s, ev) => { e.SetBool("AC", true); Changed(false); };
+                ac.Unchecked += (s, ev) => { e.SetBool("AC", false); Changed(false); };
+                c.Children.Add(ac);
+                c.Children.Add(Ui.Label("Icon"));
+                var icf = IconField(e.GetStr("IC"), "name", v => e.SetStr("IC", v), oe == null ? null : oe.GetStr("IC"));
+                icf.Margin = new Thickness(0, 0, 0, 8);
+                c.Children.Add(icf);
+                c.Children.Add(TextField("Title", () => e.GetStr("TI") ?? "", v => e.SetStr("TI", v), oe == null ? null : (oe.GetStr("TI") ?? ""), false, 1, null, 420));
+                c.Children.Add(TextField("Text", () => e.GetStr("TX") ?? "", v => e.SetStr("TX", v), oe == null ? null : (oe.GetStr("TX") ?? ""), true, 3, null, double.NaN));
+                var del = Ui.Btn("Delete slot", () => { if (Ui.Confirm(this, "Delete glance " + k0 + "?")) { pe.Remove(k0); Changed(true); } }, true);
+                del.HorizontalAlignment = HorizontalAlignment.Left;
+                c.Children.Add(del);
+            }
+        }
+
+        // ================================================================== tab: notes
+        /// <summary>Names of the profiles other players sent you, read (never written) from totalRP3_Data.lua.</summary>
+        Dictionary<string, string> Register()
+        {
+            if (inst == null) return new Dictionary<string, string>();
+            Dictionary<string, string> r;
+            if (registerCache.TryGetValue(inst.Key, out r)) return r;
+            r = new Dictionary<string, string>();
+            registerCache[inst.Key] = r;
+            try
+            {
+                var path = Path.Combine(Path.GetDirectoryName(inst.SvFile), "totalRP3_Data.lua");
+                if (!File.Exists(path)) return r;
+                var L = File.ReadAllLines(path, new System.Text.UTF8Encoding(false));
+                int rs = Array.IndexOf(L, "TRP3_Register = {");
+                if (rs < 0) return r;
+                int re = Lua.BlockEnd(L, rs);
+                var hdr = new Regex("^\\[\"(.+)\"\\] = \\{$");
+                int ps = Lua.FindChild(L, rs, re, "[\"profiles\"] = {", null);
+                if (ps >= 0)
+                {
+                    int pe = Lua.BlockEnd(L, ps);
+                    for (int i = ps + 1; i < pe; i++)
+                    {
+                        if (!L[i].EndsWith("{", StringComparison.Ordinal)) continue;
+                        int e = Lua.BlockEnd(L, i);
+                        var m = hdr.Match(L[i]);
+                        if (m.Success)
+                        {
+                            int ch = Lua.FindChild(L, i, e, "[\"characteristics\"] = {", null);
+                            if (ch >= 0)
+                            {
+                                int che = Lua.BlockEnd(L, ch);
+                                Func<string, string> get = k =>
+                                {
+                                    var pfx = "[\"" + k + "\"] = ";
+                                    int x = Lua.FindChild(L, ch, che, null, pfx);
+                                    if (x < 0) return "";
+                                    var raw = L[x].Substring(pfx.Length, L[x].Length - pfx.Length - 1);
+                                    try { return raw.StartsWith("\"", StringComparison.Ordinal) ? Lua.Decode(raw) : ""; } catch { return ""; }
+                                };
+                                var name = Regex.Replace((Trp.StripNick(get("FN")) + " " + get("LN")).Trim(), "\\|c[0-9a-fA-F]{8}|\\|r", "");
+                                if (name != "") r[m.Groups[1].Value] = name;
+                            }
+                        }
+                        i = e;
+                    }
+                }
+            }
+            catch { }
+            return r;
+        }
+
+        string TargetName(string id)
+        {
+            var own = file == null ? null : file.Profiles.FirstOrDefault(p => p.Id == id);
+            if (own != null) return own.Label + " (your profile)";
+            string n;
+            if (Register().TryGetValue(id, out n)) return n;
+            return "Unknown profile";
+        }
+
+        /// <summary>One list of notes: profile ID → text. block is a "notes" block (of a profile, or TRP3_Notes).</summary>
+        void NoteList(StackPanel c, Block b)
+        {
+            var n = b.Node; var o = b.OrigNode;
+            var rows = n.KeyedItems().Where(i => i.Val.Kind == LKind.Str).ToList();
+            if (rows.Count == 0) c.Children.Add(Ui.T("No notes.", 0, false, Ui.Muted));
+            foreach (var it in rows)
+            {
+                var id = Convert.ToString(it.Key, System.Globalization.CultureInfo.InvariantCulture);
+                var id0 = id;
+                var head = new DockPanel { Margin = new Thickness(0, 8, 0, 2) };
+                var rm = Ui.Btn("Remove", () => { if (Ui.Confirm(this, "Remove the note about " + TargetName(id0) + "?")) { n.Remove(id0); Changed(true); } }, true);
+                DockPanel.SetDock(rm, Dock.Right); head.Children.Add(rm);
+                var t = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
+                t.Inlines.Add(new Run(TargetName(id)) { FontWeight = FontWeights.SemiBold });
+                t.Inlines.Add(new Run("   " + id) { Foreground = Ui.Muted, FontSize = 11.5 });
+                head.Children.Add(t);
+                c.Children.Add(head);
+                var tf = (StackPanel)TextField(null, () => n.GetStr(id0) ?? "", v => n.SetStr(id0, v), o.GetStr(id0), true, 3, null, double.NaN);
+                System.Windows.Automation.AutomationProperties.SetName(tf.Children[0], "Note about " + TargetName(id));
+                c.Children.Add(tf);
+            }
+            // add a note about one of your profiles or a profile you have met in game
+            var known = new HashSet<string>(rows.Select(i => Convert.ToString(i.Key, System.Globalization.CultureInfo.InvariantCulture)));
+            var targets = new List<KeyValuePair<string, string>>();
+            foreach (var p in file.Profiles.Where(p => !p.IsNew && !p.Deleted && !known.Contains(p.Id)).OrderBy(p => p.Label, StringComparer.CurrentCultureIgnoreCase))
+                targets.Add(new KeyValuePair<string, string>(p.Id, p.Label + " (your profile)"));
+            foreach (var kv in Register().Where(x => !known.Contains(x.Key) && !file.Profiles.Any(p => p.Id == x.Key)).OrderBy(x => x.Value, StringComparer.CurrentCultureIgnoreCase))
+                targets.Add(new KeyValuePair<string, string>(kv.Key, kv.Value));
+            var cb = new ComboBox { Width = 360, IsEditable = true, IsTextSearchEnabled = true, ToolTip = "Your profiles first, then the players Total RP 3 has met" };
+            System.Windows.Automation.AutomationProperties.SetName(cb, "Note about");
+            foreach (var x in targets) cb.Items.Add(new ComboBoxItem { Content = x.Value, Tag = x.Key, ToolTip = x.Key });
+            var add = Ui.Btn("Add note", () =>
+            {
+                var it = cb.SelectedItem as ComboBoxItem;
+                if (it == null) { Ui.Alert(this, "Choose a profile from the list first."); return; }
+                n.SetStr((string)it.Tag, "");
+                Changed(true);
+            }, true);
+            add.Margin = new Thickness(6, 0, 0, 0);
+            var row = Ui.Row(new TextBlock { Text = "Add a note about:", Foreground = Ui.Muted, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) }, cb, add);
+            row.Margin = new Thickness(0, 12, 0, 0);
+            c.Children.Add(row);
+        }
+
+        void TabNotes(StackPanel body)
+        {
+            var p = cur;
+            body.Children.Add(Ui.T("Private notes: they are never sent to other players. Notes left empty are removed when you save.", 12, false, Ui.Muted));
+            var b = p.B("notes");
+            StackPanel c1; var card1 = Ui.Card("Notes of the profile \"" + p.Label + "\"", out c1); card1.Margin = new Thickness(0, 8, 0, 0);
+            body.Children.Add(card1);
+            c1.Children.Add(Ui.T("In game you see these notes while this profile is active. The note about this profile itself is the one on your own Notes tab.", 12, false, Ui.Muted));
+            if (b == null) c1.Children.Add(Ui.T("This profile has no notes table.", 0, false, Ui.Warn));
+            else if (b.Err != "") c1.Children.Add(Ui.T("The notes cannot be edited: " + b.Err, 0, false, Ui.Err));
+            else NoteList(c1, b);
+
+            StackPanel c2; var card2 = Ui.Card("Account-wide notes", out c2); card2.Margin = new Thickness(0, 12, 0, 0);
+            body.Children.Add(card2);
+            c2.Children.Add(Ui.T("Shared by all your profiles in " + inst.FlavorName + " (" + inst.Account + ").", 12, false, Ui.Muted));
+            var an = file.AccountNotes;
+            if (an == null) c2.Children.Add(Ui.T("This file has no account notes table yet: log in once with Total RP 3, then come back.", 0, false, Ui.Warn));
+            else if (an.B("notes").Err != "") c2.Children.Add(Ui.T("The account notes cannot be edited: " + an.B("notes").Err, 0, false, Ui.Err));
+            else
+            {
+                NoteList(c2, an.B("notes"));
+                if (an.Dirty)
+                {
+                    var undo = Ui.Btn("Discard changes to the account notes", () => { an.Reset(); Changed(true); }, true);
+                    undo.HorizontalAlignment = HorizontalAlignment.Left; undo.Margin = new Thickness(0, 10, 0, 0);
+                    c2.Children.Add(undo);
+                }
+            }
+        }
+
+        // ================================================================== companion tabs
+        FrameworkElement CompTabProfile()
+        {
+            var p = cur; var b = p.B("data"); var d = b.Node; var od = b.OrigNode;
+            aboutFocus = null;
+            var body = new StackPanel { Margin = new Thickness(2, 10, 6, 20) };
+            Action<string, string> setOpt = (k, v) => { if (v.Trim() == "") d.Remove(k); else d.SetStr(k, v); };
+
+            StackPanel c1; body.Children.Add(Ui.Card("Companion profile", out c1));
+            var w1 = Wrap();
+            w1.Children.Add(TextField("Profile name (only you see it)", () => p.Name, v => { p.Name = v; }, p.IsNew ? null : p.OrigName));
+            c1.Children.Add(w1);
+
+            StackPanel c2; body.Children.Add(Ui.Card("Names and titles", out c2));
+            var w2 = Wrap();
+            w2.Children.Add(TextField("Name · NA", () => d.GetStr("NA") ?? "", v => setOpt("NA", v), od.GetStr("NA") ?? ""));
+            w2.Children.Add(TextField("Title · TI", () => d.GetStr("TI") ?? "", v => setOpt("TI", v), od.GetStr("TI") ?? ""));
+            w2.Children.Add(ColorField("Name color (hex) · NH", d, "NH", od.GetStr("NH"), true));
+            var icw = new StackPanel { Width = 300, Margin = new Thickness(0, 0, 14, 10) };
+            icw.Children.Add(Ui.Label("Icon · IC"));
+            icw.Children.Add(IconField(d.GetStr("IC"), "name", v => d.SetStr("IC", v), od.GetStr("IC")));
+            w2.Children.Add(icw);
+            c2.Children.Add(w2);
+
+            StackPanel c3; body.Children.Add(Ui.Card("About", out c3));
+            c3.Children.Add(BgField("Page background · BK", d.GetNum("BK"), od.GetNum("BK"), v => d.SetNum("BK", v), 340));
+            c3.Children.Add(AboutToolbar(p));
+            c3.Children.Add(MarkupBox(() => d.GetStr("TX") ?? "", v => setOpt("TX", v), od.GetStr("TX") ?? "", 380, "Companion description"));
+            return new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        }
+
+        // How Total RP 3 stores links (TRP3_Companions.player[profile].links): companion ID → type.
+        //   MOUNT      → the mount's spell ID, as text ("32235")
+        //   BATTLE_PET → the battle pet's name: its custom name, or the species name
+        //   PET        → the hunter / warlock pet's name
+        static readonly string[][] LinkTypes = {
+            new[] { "MOUNT", "Mount", "Mount spell ID",
+                "The number of the mount's spell, not its item or its mount journal number. On Wowhead, open the mount's spell: the number comes after \"spell=\" in the address (Golden Gryphon: 32235)." },
+            new[] { "BATTLE_PET", "Battle pet", "Battle pet name",
+                "The name shown in your Pet Journal: the name you gave it, or the species name if you never renamed it (e.g. Astral Emperor's Serpentling). Capitals, accents and apostrophes count." },
+            new[] { "PET", "Pet (hunter, warlock…)", "Pet name",
+                "Your hunter's or warlock's pet, by its name exactly as shown in game. Rename the pet first: a pet that still has its family name (\"Wolf\") shares the profile with every pet of that name." },
+        };
+
+        static string LinkTypeName(string t)
+        {
+            if (t == "MOUNT") return "Mount";
+            if (t == "BATTLE_PET") return "Battle pet";
+            if (t == "PET") return "Pet";
+            return t;
+        }
+
+        /// <summary>The companion profile a companion ID is linked to (other than except), or null.</summary>
+        Profile LinkedElsewhere(string id, Profile except)
+        {
+            return file.Companions.FirstOrDefault(q => q != except && !q.Deleted && q.Links != null && q.Links.Get(id) != null);
+        }
+
+        void CompTabLinks(StackPanel body)
+        {
+            var p = cur; var b = p.B("links");
+            StackPanel c; body.Children.Add(Ui.Card("Linked companions", out c));
+            c.Children.Add(Ui.T("Total RP 3 shows this profile for the companions linked to it, on every character of the account: a mount's profile appears on you while you ride it, a pet's or battle pet's on the pet itself. Each companion can be linked to one profile only.", 12, false, Ui.Muted));
+            if (b == null || b.Node == null) { c.Children.Add(Ui.T("The links of this profile cannot be edited" + (b != null && b.Err != "" ? ": " + b.Err : "."), 0, false, Ui.Err)); return; }
+            var n = b.Node; var o = b.OrigNode;
+            var links = n.KeyedItems();
+            if (links.Count == 0) c.Children.Add(Ui.T("No companion is linked to this profile.", 0, false, Ui.Muted));
+            var grid = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(100) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            int row = 0;
+            foreach (var it in links)
+            {
+                var id = Convert.ToString(it.Key, System.Globalization.CultureInfo.InvariantCulture);
+                var type = it.Val.Kind == LKind.Str ? it.Val.S : it.Val.Raw;
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                bool isNew = o.Get(id) == null;
+                var t1 = new TextBlock { Text = LinkTypeName(type), FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 4, 8, 4) };
+                var t2 = new TextBlock { TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 4, 8, 4) };
+                t2.Inlines.Add(new Run(type == "MOUNT" ? "spell " + id : id));
+                if (isNew) t2.Inlines.Add(new Run("   (new, not saved)") { Foreground = Ui.Changed });
+                var other = LinkedElsewhere(id, p);
+                if (other != null) t2.Inlines.Add(new Run("   also linked to \"" + other.Label + "\": Total RP 3 will use only one of them") { Foreground = Ui.Warn });
+                if (type == "MOUNT" && !Regex.IsMatch(id, "^[0-9]+$")) t2.Inlines.Add(new Run("   not a spell number: this link does nothing") { Foreground = Ui.Err });
+                System.Windows.Automation.AutomationProperties.SetName(t2, LinkTypeName(type) + " " + id + (isNew ? " (new)" : ""));
+                var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                if (type == "MOUNT" && Regex.IsMatch(id, "^[0-9]+$"))
+                {
+                    var wh = Ui.Btn("Wowhead", () => { try { Process.Start("https://www.wowhead.com/spell=" + id); } catch { } }, true);
+                    wh.ToolTip = "Opens the spell's page on wowhead.com in your browser, to see which mount it is";
+                    btns.Children.Add(wh);
+                }
+                var un = Ui.Btn("Unlink", () => { n.Remove(id); Changed(true); RefreshProfileLabels(); }, true);
+                System.Windows.Automation.AutomationProperties.SetName(un, "Unlink " + id);
+                btns.Children.Add(un);
+                Grid.SetRow(t1, row); Grid.SetRow(t2, row); Grid.SetColumn(t2, 1); Grid.SetRow(btns, row); Grid.SetColumn(btns, 2);
+                grid.Children.Add(t1); grid.Children.Add(t2); grid.Children.Add(btns);
+                row++;
+            }
+            if (row > 0) c.Children.Add(grid);
+            var removed = o.KeyedItems().Select(i => Convert.ToString(i.Key, System.Globalization.CultureInfo.InvariantCulture)).Where(id => n.Get(id) == null).ToList();
+            if (removed.Count > 0) c.Children.Add(Ui.T("Unlinked when you save: " + string.Join(", ", removed), 12, false, Ui.Changed));
+
+            StackPanel a; var card = Ui.Card("Link a companion", out a); card.Margin = new Thickness(0, 12, 0, 0);
+            body.Children.Add(card);
+            var warn = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
+            warn.Inlines.Add(new Run("Type the value exactly. ") { FontWeight = FontWeights.SemiBold, Foreground = Ui.Warn });
+            warn.Inlines.Add(new Run("The editor cannot see your pets and mounts: a wrong name or number is saved anyway, and in game simply nothing happens. In game, Total RP 3 lets you pick from a list instead: Companions profiles → a profile's menu → Link to…"));
+            a.Children.Add(warn);
+            var w = Wrap();
+            var tsp = new StackPanel { Width = 220, Margin = new Thickness(0, 0, 14, 10) };
+            tsp.Children.Add(Ui.Label("Type"));
+            var type0 = new ComboBox();
+            System.Windows.Automation.AutomationProperties.SetName(type0, "Companion type");
+            foreach (var lt in LinkTypes) type0.Items.Add(new ComboBoxItem { Content = lt[1], Tag = lt });
+            type0.SelectedIndex = 0;
+            tsp.Children.Add(type0);
+            w.Children.Add(tsp);
+            var vsp = new StackPanel { Width = 300, Margin = new Thickness(0, 0, 14, 10) };
+            var vlab = Ui.Label(LinkTypes[0][2]);
+            vsp.Children.Add(vlab);
+            var val = new TextBox { Padding = new Thickness(3, 2, 3, 2) };
+            System.Windows.Automation.AutomationProperties.SetName(val, "Companion ID or name");
+            vsp.Children.Add(val);
+            w.Children.Add(vsp);
+            var go = Ui.Btn("Link", null);
+            go.VerticalAlignment = VerticalAlignment.Bottom; go.Margin = new Thickness(0, 0, 0, 10);
+            w.Children.Add(go);
+            a.Children.Add(w);
+            var hint = Ui.T(LinkTypes[0][3], 12, false, Ui.Muted);
+            a.Children.Add(hint);
+            var err = Ui.T("", 12, false, Ui.Err);
+            a.Children.Add(err);
+            type0.SelectionChanged += (s, e) => { var lt = (string[])((ComboBoxItem)type0.SelectedItem).Tag; vlab.Text = lt[2]; hint.Text = lt[3]; err.Text = ""; };
+            Action link = () =>
+            {
+                var lt = (string[])((ComboBoxItem)type0.SelectedItem).Tag;
+                var v = val.Text.Trim();
+                err.Text = "";
+                if (v == "") { err.Text = "Type the " + lt[2].ToLowerInvariant() + "."; return; }
+                if (lt[0] == "MOUNT")
+                {
+                    var m = Regex.Match(v, "spell[=/](\\d+)");   // a pasted Wowhead address
+                    if (m.Success) v = m.Groups[1].Value;
+                    if (!Regex.IsMatch(v, "^[1-9][0-9]{0,9}$")) { err.Text = "A mount spell ID is a whole number, e.g. 32235 (the number after \"spell=\" in Wowhead's address)."; return; }
+                }
+                else if (v.Length > 60) { err.Text = "That name is too long for a pet name."; return; }
+                if (n.Get(v) != null) { err.Text = "Already linked to this profile."; return; }
+                var other = LinkedElsewhere(v, p);
+                if (other != null && !Ui.Confirm(this, "\"" + v + "\" is linked to the companion profile \"" + other.Label + "\".\n\nA companion can have one profile only: move it to \"" + p.Label + "\"?", "Move the link")) return;
+                if (other != null) other.Links.Remove(v);
+                n.SetStr(v, lt[0]);
+                Changed(true); RefreshProfileLabels();
+            };
+            go.Click += (s, e) => link();
+            val.KeyDown += (s, e) => { if (e.Key == System.Windows.Input.Key.Enter) link(); };
+        }
+
+        // ================================================================== tab: about
+        static readonly Dictionary<int, string> TemplateNames = new Dictionary<int, string> {
+            { 1, "1 = Free text" }, { 2, "2 = Blocks (each with icon and background)" }, { 3, "3 = Appearance, personality, history" } };
+
+        FrameworkElement TabAbout()
+        {
+            var p = cur; var b = p.B("about"); var n = b.Node; var o = b.OrigNode;
+            aboutFocus = null;
+            var te = (int)(n.GetNum("TE") ?? 1);
+            var dock = new DockPanel { Margin = new Thickness(2, 10, 6, 6) };
+
+            StackPanel sc; var set = Ui.Card(null, out sc); set.Margin = new Thickness(0, 0, 0, 8);
+            var w = Wrap();
+            w.Children.Add(NumCombo("Template · TE", n, o, "TE", TemplateNames, () => RenderTab()));
+            w.Children.Add(BgField("Page background · BK", n.GetNum("BK"), o.GetNum("BK"), v => n.SetNum("BK", v), 340));
+            sc.Children.Add(w);
+            sc.Children.Add(Ui.T("Only the selected template is shown in game. The text of the other templates stays in the file and comes back if you select them again.", 11.5, false, Ui.Muted));
+            DockPanel.SetDock(set, Dock.Top); dock.Children.Add(set);
+
+            var tb = AboutToolbar(p);
+            DockPanel.SetDock(tb, Dock.Top); dock.Children.Add(tb);
+
+            if (te == 1)
+            {
+                var ot1 = o.Get("T1");
+                dock.Children.Add(MarkupBox(
+                    () => { var t1 = n.Get("T1"); return t1 == null ? "" : (t1.GetStr("TX") ?? ""); },
+                    v => { var t1 = n.Get("T1"); if (t1 == null) { t1 = LNode.Table(); n.Set("T1", t1); } t1.SetStr("TX", v); },
+                    ot1 == null ? "" : (ot1.GetStr("TX") ?? ""), double.NaN, "About text"));
+                return dock;
+            }
+            var body = new StackPanel();
+            if (te == 2) AboutBlocks(body, n, o);
+            else if (te == 3) AboutSections(body, n, o);
+            else body.Children.Add(Ui.T("Template " + te + " is not known to this editor: choose 1, 2 or 3.", 0, false, Ui.Warn));
+            dock.Children.Add(new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled });
+            return dock;
+        }
+
+        /// <summary>Template 2: a list of blocks, each with text, icon (IC) and background (BK).</summary>
+        void AboutBlocks(StackPanel body, LNode n, LNode o)
+        {
+            var t2 = n.Get("T2"); var ot2 = o.Get("T2");
+            var rows = t2 == null ? new List<LItem>() : t2.ArrayItems().Where(i => i.Val.IsTable).ToList();
+            var orows = ot2 == null ? new List<LItem>() : ot2.ArrayItems().Where(i => i.Val.IsTable).ToList();
+            if (rows.Count == 0) body.Children.Add(Ui.T("No blocks yet. Add the first one below.", 0, false, Ui.Muted));
+            for (int idx = 0; idx < rows.Count; idx++)
+            {
+                var it = rows[idx]; var e = it.Val; int i0 = idx;
+                var oe = idx < orows.Count ? orows[idx].Val : null;
+                StackPanel c; var card = Ui.Card("Block " + (idx + 1), out c); card.Margin = new Thickness(0, 0, 0, 8);
+                Action<int> move = d =>
+                {
+                    var all = t2.Items; int a = all.IndexOf(it), z = all.IndexOf(rows[i0 + d]);
+                    var tmp = all[a]; all[a] = all[z]; all[z] = tmp; Changed(true);
+                };
+                var head = Wrap();
+                var icw = new StackPanel { Margin = new Thickness(0, 0, 14, 10) };
+                icw.Children.Add(Ui.Label("Icon · IC"));
+                icw.Children.Add(IconField(e.GetStr("IC"), "name", v => e.SetStr("IC", v), oe == null ? null : oe.GetStr("IC")));
+                head.Children.Add(icw);
+                head.Children.Add(BgField("Background · BK", e.GetNum("BK"), oe == null ? null : oe.GetNum("BK"), v => e.SetNum("BK", v), 300));
+                var btns = Ui.Row(Ui.Btn("↑", () => move(-1), true), Ui.Btn("↓", () => move(1), true),
+                    Ui.Btn("Remove", () => { if (Ui.Confirm(this, "Remove block " + (i0 + 1) + " and its text?")) { t2.Items.Remove(it); Changed(true); } }, true));
+                ((Button)btns.Children[0]).IsEnabled = i0 > 0; ((Button)btns.Children[1]).IsEnabled = i0 < rows.Count - 1;
+                ((Button)btns.Children[0]).ToolTip = "Move up"; ((Button)btns.Children[1]).ToolTip = "Move down";
+                btns.VerticalAlignment = VerticalAlignment.Bottom; btns.Margin = new Thickness(0, 0, 0, 10);
+                head.Children.Add(btns);
+                c.Children.Add(head);
+                c.Children.Add(MarkupBox(() => e.GetStr("TX") ?? "", v => e.SetStr("TX", v), oe == null ? null : (oe.GetStr("TX") ?? ""), 230, "Block " + (idx + 1) + " text"));
+                body.Children.Add(card);
+            }
+            var add = Ui.Btn("+ Add block", () =>
+            {
+                if (t2 == null) { t2 = LNode.Table(); n.Set("T2", t2); }
+                t2.Items.Add(new LItem { Val = LNode.Make("TX", "", "IC", "inv_misc_questionmark", "BK", 1) });
+                Changed(true);
+            });
+            add.HorizontalAlignment = HorizontalAlignment.Left;
+            body.Children.Add(add);
+        }
+
+        /// <summary>Template 3: appearance (PH), personality (PS) and history (HI), each with text, icon and background.</summary>
+        void AboutSections(StackPanel body, LNode n, LNode o)
+        {
+            var ot3 = o.Get("T3");
+            foreach (var s in Trp.T3Sections)
+            {
+                var key = s[0];
+                Func<LNode> get = () => { var t3 = n.Get("T3"); return t3 == null ? null : t3.Get(key); };
+                Func<LNode> ensure = () =>
+                {
+                    var t3 = n.Get("T3"); if (t3 == null) { t3 = LNode.Table(); n.Set("T3", t3); }
+                    var sec = t3.Get(key); if (sec == null || !sec.IsTable) { sec = LNode.Table(); t3.Set(key, sec); }
+                    return sec;
+                };
+                var e = get();
+                var oe = ot3 == null ? null : ot3.Get(key);
+                StackPanel c; var card = Ui.Card(s[1] + " · " + key, out c); card.Margin = new Thickness(0, 0, 0, 8);
+                var head = Wrap();
+                var icw = new StackPanel { Margin = new Thickness(0, 0, 14, 10) };
+                icw.Children.Add(Ui.Label("Icon · IC"));
+                icw.Children.Add(IconField(e == null ? "" : (e.GetStr("IC") ?? ""), "name", v => ensure().SetStr("IC", v), oe == null ? null : (oe.GetStr("IC") ?? "")));
+                head.Children.Add(icw);
+                head.Children.Add(BgField("Background · BK", e == null ? null : e.GetNum("BK"), oe == null ? null : oe.GetNum("BK"), v => ensure().SetNum("BK", v), 300));
+                c.Children.Add(head);
+                c.Children.Add(MarkupBox(() => { var x = get(); return x == null ? "" : (x.GetStr("TX") ?? ""); }, v => ensure().SetStr("TX", v),
+                    oe == null ? "" : (oe.GetStr("TX") ?? ""), 230, s[1] + " text"));
+                body.Children.Add(card);
+            }
+        }
+
+        /// <summary>A background picker. TRP3 uses background 1 when none is set.</summary>
+        FrameworkElement BgField(string label, double? val, double? orig, Action<int> set, double width)
+        {
+            var sp = new StackPanel { Width = width, Margin = new Thickness(0, 0, 14, 10), HorizontalAlignment = HorizontalAlignment.Left };
+            sp.Children.Add(Ui.Label(label));
+            var cb = new ComboBox { ToolTip = "Background texture from Total RP 3's list" };
+            System.Windows.Automation.AutomationProperties.SetName(cb, label);
+            var list = backgrounds ?? Enumerable.Range(1, 60).Select(i => new KeyValuePair<int, string>(i, null)).ToList();
+            int curV = (int)(val ?? 1);
+            var entries = list.ToList();
+            if (!entries.Any(x => x.Key == curV)) entries.Insert(0, new KeyValuePair<int, string>(curV, "(not in this version's list)"));
+            foreach (var kv in entries)
+            {
+                var it = new ComboBoxItem { Content = Trp.BackgroundName(kv.Key, kv.Value) + (val == null && kv.Key == 1 ? "  — default" : ""), Tag = kv.Key, ToolTip = kv.Value };
+                cb.Items.Add(it);
+                if (kv.Key == curV) cb.SelectedItem = it;
+            }
+            Action mark = () =>
+            {
+                var it = cb.SelectedItem as ComboBoxItem;
+                var ch = it != null && (int)it.Tag != (int)(orig ?? 1);
+                cb.BorderBrush = ch ? Ui.Changed : Ui.Normal; cb.BorderThickness = new Thickness(ch ? 2 : 1);
+            };
+            mark();
+            cb.SelectionChanged += (s, e) =>
+            {
+                var it = cb.SelectedItem as ComboBoxItem;
+                if (it == null) return;
+                set((int)it.Tag); mark(); Changed(false);
+            };
+            sp.Children.Add(cb);
+            return sp;
+        }
+
+        /// <summary>Text box with TRP3 markup and a live preview next to it. height NaN = fill the space.</summary>
+        FrameworkElement MarkupBox(Func<string> get, Action<string> set, string orig, double height, string name)
+        {
+            var g = new Grid();
+            if (!double.IsNaN(height)) g.Height = height;
+            g.ColumnDefinitions.Add(new ColumnDefinition());
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            g.ColumnDefinitions.Add(new ColumnDefinition());
+            var ta = new TextBox
+            {
+                Text = get(), AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
+                FontFamily = new FontFamily("Consolas"), FontSize = 12.5, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(4),
+            };
+            SpellCheck.SetIsEnabled(ta, false);
+            System.Windows.Automation.AutomationProperties.SetName(ta, name);
+            var viewer = new FlowDocumentScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, BorderBrush = Ui.CardLine, BorderThickness = new Thickness(1) };
+            var deb = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+            Action upd = () => { viewer.Document = Preview.Render(ta.Text, x => icons == null || icons.Exists(x)); };
+            deb.Tick += (s, e) => { deb.Stop(); upd(); };
+            Action mark = () => { bool ch = orig == null ? ta.Text != "" : Norm(ta.Text) != orig; ta.BorderBrush = ch ? Ui.Changed : Ui.Normal; ta.BorderThickness = new Thickness(ch ? 2 : 1); };
+            mark();
+            ta.TextChanged += (s, e) => { set(Norm(ta.Text)); mark(); deb.Stop(); deb.Start(); Changed(false); };
+            ta.GotKeyboardFocus += (s, e) => { aboutFocus = ta; };
+            if (aboutFocus == null) aboutFocus = ta;
+            g.Children.Add(ta);
+            Grid.SetColumn(viewer, 2); g.Children.Add(viewer);
+            g.Margin = new Thickness(0, 0, 0, 4);
+            upd();
+            return g;
+        }
+
+        /// <summary>Formatting toolbar: it acts on the last About text box that had the focus.</summary>
+        FrameworkElement AboutToolbar(Profile p)
+        {
+            Action<string, string> wrapSel = (a, z) =>
+            {
+                var ta = aboutFocus;
+                if (ta == null) { Ui.Alert(this, "Click in a text box first."); return; }
+                int st = ta.SelectionStart, len = ta.SelectionLength;
+                ta.SelectedText = a + ta.SelectedText + z;
+                ta.Focus(); ta.Select(st + a.Length, len);
+            };
+            var colors = new List<KeyValuePair<string, string>> {
+                new KeyValuePair<string, string>("9d9d9d", "Poor (grey)"), new KeyValuePair<string, string>("ffffff", "Common (white)"),
+                new KeyValuePair<string, string>("1eff00", "Uncommon (green)"), new KeyValuePair<string, string>("0070dd", "Rare (blue)"),
+                new KeyValuePair<string, string>("a335ee", "Epic (purple)"), new KeyValuePair<string, string>("ff8000", "Legendary (orange)"),
+            };
+            var nameCol = p.CharStr("CH");
+            if (!string.IsNullOrEmpty(nameCol)) colors.Insert(0, new KeyValuePair<string, string>(nameCol, "Name color"));
+            var colBox = new ComboBox { Width = 210, IsEditable = true, ToolTip = "Hex color, e.g. ff8000" };
+            foreach (var kv in colors)
+            {
+                var it = new ComboBoxItem { Tag = kv.Key };
+                it.Content = Ui.Row(new Border { Width = 14, Height = 14, Margin = new Thickness(0, 0, 6, 0), Background = SafeBrush(kv.Key), BorderBrush = Theme.Line, BorderThickness = new Thickness(1) }, new TextBlock { Text = kv.Key + "  " + kv.Value });
+                colBox.Items.Add(it);
+            }
+            TextSearch.SetTextPath(colBox, "Tag");
+            colBox.SelectedIndex = 0;
+            Func<string> colVal = () =>
+            {
+                var it = colBox.SelectedItem as ComboBoxItem;
+                var v = it != null ? (string)it.Tag : colBox.Text;
+                return (v ?? "").Trim().TrimStart('#');
+            };
+            var sizeBox = new ComboBox { Width = 70, ToolTip = "Icon size" };
+            foreach (var z in new[] { 18, 24, 32 }) sizeBox.Items.Add(z);
+            sizeBox.SelectedItem = 24;
+            var tb = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+            tb.Children.Add(colBox);
+            var colorize = Ui.Btn("Color selection", () =>
+            {
+                var c = colVal();
+                if (!Regex.IsMatch(c, "^[0-9a-fA-F]{6}$")) { Ui.Alert(this, "Type a 6-digit hex color, e.g. ff8000."); return; }
+                wrapSel("{col:" + c.ToLowerInvariant() + "}", "{/col}");
+            }, true);
+            colorize.Margin = new Thickness(6, 0, 14, 0);
+            tb.Children.Add(colorize);
+            tb.Children.Add(sizeBox);
+            var iconBtn = Ui.Btn("Icon…", () => { var v = IconPicker("name", ""); if (v != null) wrapSel("{icon:" + v + ":" + sizeBox.SelectedItem + "}", ""); }, true);
+            iconBtn.Margin = new Thickness(6, 0, 6, 0);
+            tb.Children.Add(iconBtn);
+            tb.Children.Add(Ui.Btn("Separator", () => wrapSel("\n" + Trp.Break + "\n", ""), true));
+            foreach (var tag in new[] { "h1:c", "h2:c", "h3", "h3:c", "p", "p:c" })
+            {
+                var t0 = tag; var close = tag.Split(':')[0];
+                var bt = Ui.Btn("{" + tag + "}", () => wrapSel("{" + t0 + "}", "{/" + close + "}"), true);
+                bt.ToolTip = (close == "p" ? "Paragraph" : "Heading " + close.Substring(1)) + (tag.EndsWith(":c") ? ", centered" : "");
+                tb.Children.Add(bt);
+            }
+            tb.Children.Add(Ui.Btn("Link…", () =>
+            {
+                var ta = aboutFocus;
+                if (ta == null) { Ui.Alert(this, "Click in a text box first."); return; }
+                var u = Ui.Prompt(this, "Link", "Address (https://…)", "https://");
+                if (string.IsNullOrEmpty(u)) return;
+                var t = Ui.Prompt(this, "Link", "Link text", ta.SelectedText);
+                if (t == null) return;
+                ta.SelectedText = "{link*" + u + "*" + t + "}";
+            }, true));
+            foreach (UIElement el in tb.Children) { var bt = el as Button; if (bt != null) bt.Focusable = false; }
+            return tb;
+        }
+
+        static Brush SafeBrush(string hex)
+        {
+            try { return new SolidColorBrush((Color)ColorConverter.ConvertFromString("#" + hex)); } catch { return Brushes.Transparent; }
+        }
+
+        // ================================================================== tab: checks
+        void TabChecks(StackPanel body)
+        {
+            var p = cur;
+            var cs = Checker.Run(p, icons);
+            StackPanel c; body.Children.Add(Ui.Card("Checks: " + p.Label, out c));
+            var legend = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 12, Margin = new Thickness(0, 0, 0, 8), Foreground = Ui.Muted };
+            legend.Inlines.Add(new Run("Error") { Foreground = Ui.Err, FontWeight = FontWeights.SemiBold });
+            legend.Inlines.Add(new Run(": something that will not work in game, such as an icon that does not exist.   "));
+            legend.Inlines.Add(new Run("Check") { Foreground = Ui.Warn, FontWeight = FontWeights.SemiBold });
+            legend.Inlines.Add(new Run(": probably a mistake, such as a tag that is never closed. Neither one prevents saving."));
+            c.Children.Add(legend);
+            if (icons == null) c.Children.Add(Ui.T("The icon list is not available: icons are not checked.", 12, false, Ui.Muted));
+            if (!cs.Any(x => x.Level != "info")) c.Children.Add(Ui.T("✓ No problems found.", 0, true, Ui.Ok));
+            foreach (var x in cs)
+            {
+                var t = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 2) };
+                t.Inlines.Add(new Run(Ui.LevelName(x.Level) + ": ") { Foreground = Ui.LevelBrush(x.Level), FontWeight = FontWeights.SemiBold });
+                t.Inlines.Add(new Run(x.Msg));
+                c.Children.Add(t);
+            }
+
+            StackPanel c2; body.Children.Add(Ui.Card("All " + inst.FlavorName + " profiles", out c2));
+            var g = new Grid();
+            foreach (var wd in new[] { 0.0, 80, 80 }) g.ColumnDefinitions.Add(new ColumnDefinition { Width = wd == 0 ? new GridLength(1, GridUnitType.Star) : new GridLength(wd) });
+            int r = 0;
+            Action<FrameworkElement, int> put = (el, col) => { Grid.SetRow(el, r); Grid.SetColumn(el, col); g.Children.Add(el); };
+            g.RowDefinitions.Add(new RowDefinition());
+            put(Ui.T("Profile", 0, true), 0); put(Ui.T("Errors", 0, true), 1); put(Ui.T("Checks", 0, true), 2);
+            foreach (var q in Sorted())
+            {
+                r++; g.RowDefinitions.Add(new RowDefinition());
+                var cq = Checker.Run(q, icons);
+                int ne = cq.Count(x => x.Level == "err"), nw = cq.Count(x => x.Level == "warn");
+                var q0 = q;
+                var link = new TextBlock { Margin = new Thickness(0, 3, 0, 3) };
+                var h = new Hyperlink(new Run((q.Dirty ? "● " : "") + q.Label));
+                h.Click += (s, e) => { SelectProfile(q0); };
+                link.Inlines.Add(h);
+                put(link, 0);
+                put(Ui.T(ne.ToString(), 0, false, ne > 0 ? Ui.Err : null), 1);
+                put(Ui.T(nw.ToString(), 0, false, nw > 0 ? Ui.Warn : null), 2);
+            }
+            c2.Children.Add(g);
+        }
+
+        // ================================================================== icon picker
+        string IconPicker(string mode, string initial)
+        {
+            if (icons == null) { Ui.Alert(this, "Total RP 3's icon list is not available for this game."); return null; }
+            var w = new Window { Title = "Choose an icon" + (mode == "id" ? " (its file ID will be saved)" : ""), Owner = this, Width = 900, Height = 640, WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false };
+            var dp = new DockPanel { Margin = new Thickness(12) };
+            var q = new TextBox { Text = initial != null && !Regex.IsMatch(initial, "^\\d+$") ? initial : "", Padding = new Thickness(4) };
+            var info = Ui.T("", 12, false, Ui.Muted); info.Margin = new Thickness(0, 4, 0, 6);
+            var top = new StackPanel();
+            top.Children.Add(Ui.Label("Search by name (e.g. sword, holy renew) or by file ID"));
+            top.Children.Add(q); top.Children.Add(info);
+            DockPanel.SetDock(top, Dock.Top); dp.Children.Add(top);
+            string result = null;
+            var cancel = Ui.Btn("Close", () => w.Close()); cancel.IsCancel = true; cancel.HorizontalAlignment = HorizontalAlignment.Right; cancel.Margin = new Thickness(0, 8, 0, 0);
+            DockPanel.SetDock(cancel, Dock.Bottom); dp.Children.Add(cancel);
+            var panel = new WrapPanel();
+            dp.Children.Add(new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+            var deb = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            Action run = () =>
+            {
+                panel.Children.Clear();
+                var s = q.Text.Trim().ToLowerInvariant();
+                var res = new List<int>();
+                long idq;
+                if (Regex.IsMatch(s, "^\\d+$") && long.TryParse(s, out idq)) { int i = Array.IndexOf(icons.Ids, idq); if (i >= 0) res.Add(i); }
+                var words = s.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                if (words.Length > 0)
+                    for (int i = 0; i < icons.Names.Length && res.Count < 300; i++)
+                    {
+                        var nm = icons.Names[i].ToLowerInvariant();
+                        if (words.All(x => nm.Contains(x)) && !res.Contains(i)) res.Add(i);
+                    }
+                info.Text = words.Length == 0 ? "Type to search the " + icons.Names.Length + " " + inst.FlavorName + " icons." : (res.Count >= 300 ? "First 300" : res.Count.ToString()) + " results out of " + icons.Names.Length + " " + inst.FlavorName + " icons.";
+                foreach (var i in res)
+                {
+                    var nm = icons.Names[i]; var id = icons.Ids[i];
+                    var iv = new IconView(32) { Margin = new Thickness(0, 0, 6, 0) };
+                    iv.Set(nm, true);
+                    var bt = new Button { Width = 200, Margin = new Thickness(0, 0, 6, 6), Padding = new Thickness(4), HorizontalContentAlignment = HorizontalAlignment.Left, ToolTip = nm + " · " + id };
+                    bt.Content = Ui.Row(iv, new TextBlock { Text = nm, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, Width = 150, FontSize = 11.5 });
+                    bt.Click += (s2, e2) => { result = mode == "id" ? id.ToString() : nm; w.Close(); };
+                    panel.Children.Add(bt);
+                }
+            };
+            deb.Tick += (s, e) => { deb.Stop(); run(); };
+            q.TextChanged += (s, e) => { deb.Stop(); deb.Start(); };
+            w.Content = dp;
+            w.Loaded += (s, e) => { q.Focus(); run(); };
+            w.ShowDialog();
+            return result;
+        }
+
+        // ================================================================== summary & save
+        static void Flatten(LNode node, string prefix, Dictionary<string, string> o)
+        {
+            if (node == null) return;
+            if (!node.IsTable) { o[prefix] = node.Kind == LKind.Str ? node.S : node.Raw; return; }
+            int ai = 0;
+            foreach (var it in node.Items)
+            {
+                if (it.KeyRaw != null && prefix == "" && Lua.KeyEquals(it.Key, "v")) continue;
+                var p = it.KeyRaw != null ? (prefix == "" ? "" : prefix + ".") + Convert.ToString(it.Key, System.Globalization.CultureInfo.InvariantCulture) : prefix + "[" + (++ai) + "]";
+                Flatten(it.Val, p, o);
+            }
+        }
+
+        static TextBlock DiffBlock(string a, string b)
+        {
+            a = a ?? ""; b = b ?? "";
+            int i = 0; while (i < a.Length && i < b.Length && a[i] == b[i]) i++;
+            int j = 0; while (j < a.Length - i && j < b.Length - i && a[a.Length - 1 - j] == b[b.Length - 1 - j]) j++;
+            const int ctx = 70;
+            var t = new TextBlock { TextWrapping = TextWrapping.Wrap, FontFamily = new FontFamily("Consolas"), FontSize = 12, Background = Theme.CodeBg, Padding = new Thickness(6, 4, 6, 4), Margin = new Thickness(0, 2, 0, 8) };
+            t.Inlines.Add(new Run((i > ctx ? "…" : "") + a.Substring(Math.Max(0, i - ctx), i - Math.Max(0, i - ctx))));
+            var del = a.Substring(i, a.Length - j - i); var ins = b.Substring(i, b.Length - j - i);
+            if (del.Length > 0) t.Inlines.Add(new Run(del) { Background = Theme.DiffDel, TextDecorations = TextDecorations.Strikethrough });
+            if (ins.Length > 0) t.Inlines.Add(new Run(ins) { Background = Theme.DiffAdd });
+            int sufEnd = Math.Min(a.Length, a.Length - j + ctx);
+            t.Inlines.Add(new Run(a.Substring(a.Length - j, sufEnd - (a.Length - j)) + (j > ctx ? "…" : "")));
+            return t;
+        }
+
+        static readonly Dictionary<string, string> BlockLabel = new Dictionary<string, string> {
+            { "characteristics", "Characteristics" }, { "character", "Character status" }, { "about", "About" }, { "misc", "Glances and roleplay style" }, { "profileName", "Profile name" },
+            { "notes", "Notes" }, { "data", "Names, title and description" }, { "PE", "Glances" }, { "links", "Linked companions" } };
+
+        static string TraitDesc(LNode chars)
+        {
+            var ps = chars == null ? null : chars.Get("PS");
+            if (ps == null) return "";
+            return string.Join("\n", ps.ArrayItems().Where(i => i.Val.IsTable).Select((it, i) =>
+            {
+                var t = Trp.TraitOf(it.Val); var v = (int)(it.Val.GetNum("V2") ?? 10);
+                return (i + 1) + ". " + t.Left + " " + v + " · " + (20 - v) + " " + t.Right;
+            }));
+        }
+
+        FrameworkElement Summary(List<Edit> edits)
+        {
+            var root = new StackPanel();
+            var removed = Theme.DiffDel; var added = Theme.DiffAdd;
+            var charEdits = edits.Where(e => e.Kind == "charProfile").ToList();
+            if (charEdits.Count > 0)
+            {
+                var sec0 = new StackPanel { Margin = new Thickness(0, 6, 0, 10) };
+                root.Children.Add(new Border { BorderBrush = Ui.Accent, BorderThickness = new Thickness(3, 0, 0, 0), Padding = new Thickness(10, 0, 0, 0), Child = sec0 });
+                sec0.Children.Add(Ui.T("Characters", 15, true));
+                sec0.Children.Add(Ui.T("At their next login these characters use the profile chosen here.", 12, false, Ui.Muted));
+                Func<string, string> pname = id => { var q = id == null ? null : file.Profiles.FirstOrDefault(x => x.Id == id); return id == null ? "(none)" : q != null ? q.Label : "(missing profile " + id + ")"; };
+                foreach (var e in charEdits)
+                {
+                    var ce = file.Characters.First(c => c.Key == e.Key);
+                    sec0.Children.Add(Ui.T(CharLabel(e.Key), 0, true));
+                    sec0.Children.Add(DiffBlock(pname(ce.OrigProfileId), pname(ce.ProfileId)));
+                }
+            }
+            foreach (var grp in edits.Where(e => e.P != null).GroupBy(e => e.P))
+            {
+                var p = grp.Key;
+                var sec = new StackPanel { Margin = new Thickness(0, 6, 0, 10) };
+                var bd = new Border { BorderBrush = Ui.Accent, BorderThickness = new Thickness(3, 0, 0, 0), Padding = new Thickness(10, 0, 0, 0), Child = sec };
+                var kindName = p.Comp ? "companion profile" : p.Kind == "account" ? "" : "profile";
+                sec.Children.Add(Ui.T((p.Comp ? "Companion: " : "") + p.Label + (p.IsNew ? "  —  NEW " + kindName + ", from " + p.SourceName + " (ID " + p.Id + ")" : ""), 15, true));
+                if (p.IsNew) sec.Children.Add(Ui.T("A complete " + kindName + " made from " + p.SourceName + " is added, with the changes made here.", 12, false, Ui.Muted));
+                else if (p.Deleted)
+                {
+                    List<string> used;
+                    sec.Children.Add(Ui.T("DELETED: the whole " + kindName + " (ID " + p.Id + ") is removed from the file.", 13, true, Ui.Err));
+                    if (p.Comp && LinkList(p).Count > 0) sec.Children.Add(Ui.T("Linked to " + string.Join(", ", LinkList(p).Select(l => l.Value)) + ": they will have no profile.", 12, false, Ui.Muted));
+                    if (file.Chars.TryGetValue(p.Id, out used) && used.Count > 0)
+                        sec.Children.Add(Ui.T("Used by " + string.Join(", ", used.Select(CharLabel)) + ": at their next login they switch to the default profile.", 12, false, Ui.Muted));
+                    root.Children.Add(bd);
+                    continue;
+                }
+                else
+                    foreach (var e in grp)
+                    {
+                        if (e.Kind == "profileName") { sec.Children.Add(Ui.T("Profile name", 0, true)); sec.Children.Add(DiffBlock(p.OrigName, p.Name)); continue; }
+                        var b = p.B(e.Key);
+                        var h = new TextBlock { Margin = new Thickness(0, 6, 0, 2) };
+                        h.Inlines.Add(new Run(BlockLabel[e.Key]) { FontWeight = FontWeights.SemiBold });
+                        if (b.Versioned) h.Inlines.Add(new Run("   (v " + Lua.FormatNum(b.OrigV) + " → " + Lua.FormatNum(b.OrigV + 1) + ")") { Foreground = Ui.Muted });
+                        else if (e.Kind == "newBlock") h.Inlines.Add(new Run("   (new table in the profile)") { Foreground = Ui.Muted });
+                        sec.Children.Add(h);
+                        var A = new Dictionary<string, string>(); var B = new Dictionary<string, string>();
+                        Flatten(b.OrigNode, "", A); Flatten(b.Node, "", B);
+                        int shown = 0;
+                        if (e.Key == "characteristics")
+                        {
+                            string da = TraitDesc(b.OrigNode), db = TraitDesc(b.Node);
+                            if (da != db)
+                            {
+                                shown++;
+                                sec.Children.Add(Ui.T("Traits (left points · right points)", 11.5, false, Ui.Muted));
+                                var la = da.Split('\n'); var lb = db.Split('\n');
+                                var t = new TextBlock { FontFamily = new FontFamily("Consolas"), FontSize = 12, Background = Theme.CodeBg, Padding = new Thickness(6, 4, 6, 4), Margin = new Thickness(0, 2, 0, 8) };
+                                for (int i = 0; i < Math.Max(la.Length, lb.Length); i++)
+                                {
+                                    string x = i < la.Length ? la[i] : null, y = i < lb.Length ? lb[i] : null;
+                                    if (x == y) { t.Inlines.Add(new Run(x + "\n")); continue; }
+                                    if (!string.IsNullOrEmpty(x)) { t.Inlines.Add(new Run(x) { Background = removed, TextDecorations = TextDecorations.Strikethrough }); t.Inlines.Add(new Run("\n")); }
+                                    if (!string.IsNullOrEmpty(y)) { t.Inlines.Add(new Run(y) { Background = added }); t.Inlines.Add(new Run("\n")); }
+                                }
+                                sec.Children.Add(t);
+                            }
+                        }
+                        foreach (var k in A.Keys.Union(B.Keys))
+                        {
+                            if (e.Key == "characteristics" && (k.StartsWith("PS.") || k.StartsWith("PS["))) continue;
+                            string va, vb; A.TryGetValue(k, out va); B.TryGetValue(k, out vb);
+                            if (va == vb) continue;
+                            shown++;
+                            var kl = e.Key == "notes" ? "Note about " + TargetName(k) + " (" + k + ")" : k;
+                            var sf = e.Key == "misc" && k.StartsWith("ST.") ? StyleFields.FirstOrDefault(x => "ST." + x[0] == k) : null;
+                            if (sf != null)
+                            {
+                                // roleplay style: show the words, not the numbers
+                                var names = sf[0] == "6" ? GuildValues : StyleValues;
+                                Func<string, string> word = x => { int iv; string w; return x == null ? "Do not show" : int.TryParse(x, out iv) && names.TryGetValue(iv, out w) ? w : x; };
+                                sec.Children.Add(Ui.T("Roleplay style · " + sf[1], 11.5, false, Ui.Muted));
+                                sec.Children.Add(DiffBlock(word(va) + " ", word(vb) + " "));
+                                continue;
+                            }
+                            sec.Children.Add(Ui.T(kl + (va == null ? " (added)" : vb == null ? " (removed)" : ""), 11.5, false, Ui.Muted));
+                            sec.Children.Add(DiffBlock(va, vb));
+                        }
+                        if (shown == 0) sec.Children.Add(Ui.T("Only the order of entries changed.", 12, false, Ui.Muted));
+                    }
+                var warns = Checker.Run(p, icons).Where(c => c.Level != "info").ToList();
+                if (warns.Count > 0)
+                {
+                    var ex = new Expander { Header = warns.Count + (warns.Count == 1 ? " issue found by the checks" : " issues found by the checks") + " (they do not prevent saving)", Foreground = Ui.Warn, Margin = new Thickness(0, 4, 0, 0) };
+                    var wl = new StackPanel();
+                    foreach (var c in warns) wl.Children.Add(Ui.T("• " + c.Msg, 12, false, Ui.LevelBrush(c.Level)));
+                    ex.Content = wl;
+                    sec.Children.Add(ex);
+                }
+                root.Children.Add(bd);
+            }
+            return root;
+        }
+
+        bool ShowSummary(List<Edit> edits)
+        {
+            var w = new Window { Title = "Review changes", Owner = this, Width = 900, Height = 680, WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false };
+            var dp = new DockPanel { Margin = new Thickness(14) };
+            var head = new StackPanel();
+            head.Children.Add(Ui.T("File: " + inst.SvFile, 12));
+            head.Children.Add(Ui.T("Before writing: a backup copy of the file, the version (v) of each changed block goes up by one, a full format check.", 12, false, Ui.Muted));
+            DockPanel.SetDock(head, Dock.Top); dp.Children.Add(head);
+            bool ok = false;
+            var save = Ui.Primary(Ui.Btn("Save", () => { ok = true; w.Close(); })); save.IsDefault = true;
+            var cancel = Ui.Btn("Cancel", () => w.Close()); cancel.IsCancel = true;
+            var br = Ui.Row(cancel, save); br.HorizontalAlignment = HorizontalAlignment.Right; br.Margin = new Thickness(0, 10, 0, 0);
+            DockPanel.SetDock(br, Dock.Bottom); dp.Children.Add(br);
+            dp.Children.Add(new ScrollViewer { Content = Summary(edits), VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 8, 0, 0) });
+            w.Content = dp;
+            w.ShowDialog();
+            return ok;
+        }
+
+        void DoSave()
+        {
+            if (file == null || inst == null) return;
+            CleanNotes();
+            foreach (var lst in new[] { file.Profiles, file.Companions })
+            {
+                var what = lst == file.Companions ? "companion profile" : "profile";
+                var unnamed = lst.FirstOrDefault(x => !x.Deleted && x.NameLine >= 0 && x.Name.Trim() == "" && (x.IsNew || x.NameDirty));
+                if (unnamed != null) { Ui.Alert(this, "A " + what + " has an empty name (ID " + unnamed.Id + "). Give it a name before saving. Nothing was written."); return; }
+                var dup = lst.Where(x => !x.Deleted).GroupBy(x => x.Name).FirstOrDefault(g => g.Count() > 1);
+                if (dup != null) { Ui.Alert(this, "Two " + what + "s are named \"" + dup.Key + "\". Total RP 3 needs unique names: rename one of them before saving. Nothing was written."); return; }
+            }
+            var lost = file.Characters.FirstOrDefault(c => c.Dirty && c.ProfileId != null && !file.Profiles.Any(x => x.Id == c.ProfileId && !x.Deleted));
+            if (lost != null) { Ui.Alert(this, CharLabel(lost.Key) + " is set to use a profile that is being deleted. Choose another profile for this character, or keep the profile. Nothing was written."); return; }
+            var edits = TrpFile.BuildEdits(file.All);
+            edits.AddRange(TrpFile.CharEdits(file));   // last: the profiles they point to must exist by then
+            if (edits.Count == 0) { UpdateDirty(); RenderTab(); return; }
+            foreach (var e in edits)
+            {
+                if (e.Kind == "deleteProfile") continue;
+                var v = Lua.Validate(e.Text);
+                if (!v.Ok) { Ui.Alert(this, "Format check failed for " + (e.P != null ? e.P.Label : e.Key) + " / " + (e.Key ?? e.Kind) + ":\n" + string.Join("\n", v.Messages.Take(5))); return; }
+            }
+            if (!ShowSummary(edits)) return;
+            PostSave(edits, false);
+        }
+
+        /// <summary>Total RP 3 removes a note left empty: do the same before saving.</summary>
+        void CleanNotes()
+        {
+            foreach (var p in file.All)
+            {
+                var b = p.B("notes");
+                if (b == null || b.Node == null) continue;
+                foreach (var it in b.Node.KeyedItems().Where(i => i.Val.Kind == LKind.Str && i.Val.S.Trim() == "").ToList()) b.Node.Items.Remove(it);
+            }
+        }
+
+        void PostSave(List<Edit> edits, bool force)
+        {
+            var dir = inst.FlavorDir;
+            var r = TrpFile.Save(inst.SvFile, file.Mtime, edits, force, () => Wow.IsRunning(dir));
+            if (r.Ok)
+            {
+                LoadInstall(inst, true);
+                Ui.Alert(this, "Saved and checked (" + r.Validation + ").\n\nBackup copy: " + r.Backup + "\n(in the same folder as the file)", MessageBoxImage.Information);
+                return;
+            }
+            switch (r.Error)
+            {
+                case "wow_running":
+                    wowOpen = true; UpdateDirty();
+                    Ui.Alert(this, "WoW " + inst.FlavorName + " is running: close it before saving (it would overwrite the file when it closes). Nothing was written.");
+                    return;
+                case "changed":
+                    if (Ui.Confirm(this, "The file was changed (for example by WoW) after you opened it.\n\nYour changes can still be written: they are applied only if the blocks you changed are still identical on disk; otherwise nothing is written.\n\nSave anyway?", "The file changed on disk"))
+                        PostSave(edits, true);
+                    return;
+                case "conflict":
+                    Ui.Alert(this, "Save refused, nothing was written:\n" + r.Detail + "\n\nReload the file and make your changes again.");
+                    return;
+                case "invalid":
+                    Ui.Alert(this, "Format check failed, nothing was written:\n" + r.Detail + "\n" + string.Join("\n", r.Messages));
+                    return;
+                default:
+                    Ui.Alert(this, "Error, nothing was written: " + r.Detail);
+                    return;
+            }
+        }
+
+        // ================================================================== actions
+        void ResetProfile(Profile p)
+        {
+            if (!Ui.Confirm(this, p.IsNew ? "Delete this unsaved new profile?" : p.Deleted ? "Keep " + p.Label + " and discard all its unsaved changes?" : "Discard all unsaved changes to " + p.Label + "?")) return;
+            if (p.IsNew) { List.Remove(p); cur = Sorted().FirstOrDefault(); }
+            else p.Reset();
+            RenderAll();
+        }
+
+        void UndoAll()
+        {
+            if (Ui.Confirm(this, "Discard ALL unsaved changes in " + inst.FlavorName + "?")) LoadInstall(inst, true);
+        }
+
+        bool NameTaken(string name, Profile except)
+        {
+            return List.Any(x => x != except && !x.Deleted && x.Name == name);
+        }
+
+        void DuplicateProfile()
+        {
+            if (file == null || cur == null || cur.IsNew || cur.Deleted) return;
+            var n = cur.Label + " (copy)";
+            for (int i = 2; NameTaken(n, null); i++) n = cur.Label + " (copy " + i + ")";
+            NewProfile(cur, n, "Duplicate profile");
+        }
+
+        void DeleteProfile(Profile p)
+        {
+            if (p == null) return;
+            if (p.IsDefault) { Ui.Alert(this, "The default profile cannot be deleted: Total RP 3 needs it."); return; }
+            if (p.IsNew) { ResetProfile(p); return; }
+            List<string> used;
+            var users = file.Chars.TryGetValue(p.Id, out used) && used.Count > 0 ? used.Select(CharLabel).ToList() : new List<string>();
+            var msg = "Delete the " + (p.Comp ? "companion " : "") + "profile \"" + p.Label + "\"?\n\nIt is removed from the file when you click Save (a backup copy is made first). Until then you can keep it with \"Keep this profile\"."
+                + (users.Count > 0 ? "\n\nUsed by: " + string.Join(", ", users) + ".\nAt their next login these characters switch to Total RP 3's default profile; choose another profile for them with \"Characters and profiles…\" or in game." : "")
+                + (p.Comp && LinkList(p).Count > 0 ? "\n\nLinked to: " + string.Join(", ", LinkList(p).Select(l => l.Value)) + ". They will have no profile." : "");
+            if (!Ui.Confirm(this, msg, "Delete profile")) return;
+            p.Deleted = true;
+            RenderAll();
+        }
+
+        void KeepProfile(Profile p)
+        {
+            p.Deleted = false;
+            RenderAll();
+        }
+
+        void NewProfile() { NewProfile(comp ? null : cur, "", "New profile"); }
+
+        void NewProfile(Profile from, string name, string title)
+        {
+            if (file == null) return;
+            if (comp && !file.HasCompanionList) { Ui.Alert(this, "This file has no companion list yet: log in once with Total RP 3 in this game version, then come back."); return; }
+            if (comp && title == "New profile") title = "New companion profile";
+            var w = new Window { Title = title, Owner = this, SizeToContent = SizeToContent.WidthAndHeight, ResizeMode = ResizeMode.NoResize, WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false };
+            var sp = new StackPanel { Margin = new Thickness(14) };
+            sp.Children.Add(Ui.Label(comp ? "Start from" : "Copy from"));
+            var cb = new ComboBox { Width = 420, Margin = new Thickness(0, 0, 0, 10) };
+            if (comp) cb.Items.Add(new ComboBoxItem { Content = "(empty profile)", Tag = null });
+            foreach (var p in Sorted().Where(x => !x.IsNew && !x.Deleted)) cb.Items.Add(new ComboBoxItem { Content = p.Label, Tag = p });
+            foreach (ComboBoxItem it in cb.Items) if (it.Tag == from) cb.SelectedItem = it;
+            if (cb.SelectedIndex < 0 && cb.Items.Count > 0) cb.SelectedIndex = 0;
+            sp.Children.Add(cb);
+            sp.Children.Add(Ui.Label("Name of the new profile"));
+            var tb = new TextBox { Width = 420, Padding = new Thickness(3), Text = name ?? "" };
+            System.Windows.Automation.AutomationProperties.SetName(tb, "Name of the new profile");
+            sp.Children.Add(tb);
+            var err = new TextBlock { Foreground = Ui.Err, FontSize = 12, Margin = new Thickness(0, 4, 0, 0), TextWrapping = TextWrapping.Wrap, MaxWidth = 420 };
+            sp.Children.Add(err);
+            sp.Children.Add(Ui.T(comp
+                ? "A copy includes changes you have not saved yet, but not the links: link the new profile to a pet or mount in its Links tab or in game. It is written to the file only when you save."
+                : "The new profile is a complete copy, including changes you have not saved yet, with a new ID. It is written to the file only when you save.", 11.5, false, Ui.Muted));
+            bool ok = false;
+            var bOk = Ui.Btn("Create", () =>
+            {
+                var nm = tb.Text.Trim();
+                if (nm == "") { err.Text = "Type a name."; return; }
+                if (NameTaken(nm, null)) { err.Text = "Another profile already has this name: Total RP 3 needs unique names."; return; }
+                if (cb.SelectedItem != null) { ok = true; w.Close(); }
+            }); bOk.IsDefault = true; Ui.Primary(bOk);
+            var bNo = Ui.Btn("Cancel", () => w.Close()); bNo.IsCancel = true;
+            var r = Ui.Row(bNo, bOk); r.HorizontalAlignment = HorizontalAlignment.Right; r.Margin = new Thickness(0, 12, 0, 0);
+            sp.Children.Add(r);
+            w.Content = sp;
+            w.Loaded += (s, e) => { tb.Focus(); tb.SelectAll(); };
+            w.ShowDialog();
+            if (!ok) return;
+            var src = (Profile)((ComboBoxItem)cb.SelectedItem).Tag;
+            var newId = TrpFile.NewId(file.Profiles.Concat(file.Companions));
+            Profile np;
+            if (src == null) np = TrpFile.NewCompanion(newId, tb.Text.Trim(), (icons == null ? null : icons.IdOf("inv_box_petcarrier_01")) ?? "inv_box_petcarrier_01");
+            else
+            {
+                if (src.Blocks.Values.Any(b => b.Err != "")) { Ui.Alert(this, "Some blocks of that profile cannot be read: choose another one."); return; }
+                np = TrpFile.CloneProfile(file, src, newId, tb.Text.Trim());
+            }
+            List.Add(np);
+            cur = np;
+            RenderAll();
+        }
+
+        // ================================================================== characters → profiles
+        void ChooseCharacters(Profile focus)
+        {
+            if (file == null) return;
+            if (file.Characters.Count == 0) { Ui.Alert(this, "No character of " + inst.Account + " has logged in with Total RP 3 in " + inst.FlavorName + " yet: log in once with each character, then come back."); return; }
+            var profs = file.Profiles.Where(x => !x.Deleted).OrderBy(x => x.IsDefault ? 0 : 1).ThenBy(x => x.Label, StringComparer.CurrentCultureIgnoreCase).ToList();
+            var w = new Window { Title = "Characters and profiles", Owner = this, Width = 720, Height = 620, WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false };
+            var dp = new DockPanel { Margin = new Thickness(14) };
+            var top = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+            top.Children.Add(Ui.T("The profile each character uses", 0, true));
+            top.Children.Add(Ui.T("At its next login the character uses the profile chosen here, as if you had picked it in game. Only characters that have already logged in with Total RP 3 in " + inst.FlavorName + " (" + inst.Account + ") are listed. Nothing is written until you click Save.", 12, false, Ui.Muted));
+            DockPanel.SetDock(top, Dock.Top); dp.Children.Add(top);
+            var rows = new List<Tuple<CharEntry, ComboBox>>();
+            bool ok = false;
+            var bOk = Ui.Primary(Ui.Btn("OK", () => { ok = true; w.Close(); })); bOk.IsDefault = true;
+            var bNo = Ui.Btn("Cancel", () => w.Close()); bNo.IsCancel = true;
+            var br = Ui.Row(bNo, bOk); br.HorizontalAlignment = HorizontalAlignment.Right; br.Margin = new Thickness(0, 10, 0, 0);
+            DockPanel.SetDock(br, Dock.Bottom); dp.Children.Add(br);
+            if (focus != null && !focus.Comp)
+            {
+                var hint = Ui.T("Characters using \"" + focus.Label + "\" are in bold.", 12, false, Ui.Muted);
+                DockPanel.SetDock(hint, Dock.Bottom); dp.Children.Add(hint);
+            }
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(340) });
+            int r = 0;
+            foreach (var c in file.Characters.OrderBy(x => RealmOf(x.Key), StringComparer.OrdinalIgnoreCase).ThenBy(x => x.Key, StringComparer.CurrentCultureIgnoreCase))
+            {
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                var name = new TextBlock { Text = CharLabel(c.Key), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 3, 10, 3) };
+                if (focus != null && c.ProfileId == focus.Id) name.FontWeight = FontWeights.SemiBold;
+                var cb = new ComboBox { Margin = new Thickness(0, 3, 0, 3) };
+                System.Windows.Automation.AutomationProperties.SetName(cb, "Profile of " + c.Key);
+                foreach (var pr in profs) cb.Items.Add(new ComboBoxItem { Content = pr.Label + (pr.IsNew ? "  (new, not saved)" : ""), Tag = pr.Id });
+                var curId = c.ProfileId;
+                if (curId == null || !profs.Any(x => x.Id == curId))
+                {
+                    var gone = file.Profiles.FirstOrDefault(x => x.Id == curId);
+                    cb.Items.Insert(0, new ComboBoxItem { Content = curId == null ? "(none: Total RP 3 uses the default profile)" : gone != null ? gone.Label + "  (being deleted)" : "(a profile that no longer exists: the default profile is used)", Tag = curId, Foreground = Ui.Muted });
+                }
+                foreach (ComboBoxItem it in cb.Items) if ((string)it.Tag == curId) cb.SelectedItem = it;
+                Grid.SetRow(name, r); Grid.SetRow(cb, r); Grid.SetColumn(cb, 1);
+                grid.Children.Add(name); grid.Children.Add(cb);
+                rows.Add(Tuple.Create(c, cb));
+                r++;
+            }
+            dp.Children.Add(new ScrollViewer { Content = grid, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+            w.Content = dp;
+            w.ShowDialog();
+            if (!ok) return;
+            foreach (var x in rows)
+            {
+                var sel = x.Item2.SelectedItem as ComboBoxItem;
+                if (sel == null) continue;
+                var id = (string)sel.Tag;
+                if (id != x.Item1.ProfileId) x.Item1.ProfileId = id;
+            }
+            RenderAll();
+        }
+
+        static string RealmOf(string key) { int i = key.LastIndexOf('-'); return i > 0 ? key.Substring(i + 1) : ""; }
+
+        // ================================================================== import / export
+        AddonInfo Addon() { return inst == null ? new AddonInfo() : AddonInfo.Read(inst.FlavorDir, inst.Flavor); }
+
+        void ExportProfiles(List<Profile> ps, string title, string fileName)
+        {
+            if (file == null) return;
+            ps = ps.Where(x => !x.Deleted).ToList();
+            var bad = ps.Where(x => x.Blocks.Values.Any(b => b.Err != "")).ToList();
+            ps = ps.Except(bad).ToList();
+            if (ps.Count == 0) { Ui.Alert(this, bad.Count > 0 ? "This profile cannot be read completely, so it cannot be exported." : "There is no profile to export."); return; }
+            string text;
+            try { text = Exchange.Export(ps, Addon(), DateTime.Now); }
+            catch (Exception x) { Ui.Alert(this, "The export failed: " + x.Message); return; }
+            int chars = ps.Count(x => !x.Comp), comps = ps.Count(x => x.Comp);
+
+            var w = new Window { Title = title, Owner = this, Width = 780, Height = 600, WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false };
+            var dp = new DockPanel { Margin = new Thickness(14) };
+            var top = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+            top.Children.Add(Ui.T((chars > 0 ? chars + " character profile" + (chars == 1 ? "" : "s") : "") + (chars > 0 && comps > 0 ? " and " : "") + (comps > 0 ? comps + " companion profile" + (comps == 1 ? "" : "s") : "") + ".", 0, true));
+            string how;
+            if (ps.Count == 1 && chars == 1)
+                how = "To use it in game: Total RP 3 → Character profiles → Create profile → Import profile, then paste this text (Ctrl+V). It also works with the Import button of this editor, on another computer or another game version.";
+            else if (ps.Count == 1)
+                how = "Total RP 3 cannot import companion profiles in game: import this text with this editor (Import… button), on another computer or another game version.";
+            else
+                how = "Import this text with this editor (Import… button), on another computer or another game version. In game, Total RP 3 imports one character profile at a time: export that profile alone to paste it in game.";
+            top.Children.Add(Ui.T(how, 12, false, Ui.Muted));
+            top.Children.Add(Ui.T("Changes you have not saved are included. Private notes" + (comps > 0 ? " and companion links" : "") + " are not exported." + (bad.Count > 0 ? " Not exported, because they cannot be read completely: " + string.Join(", ", bad.Select(x => x.Label)) + "." : ""), 12, false, Ui.Muted));
+            DockPanel.SetDock(top, Dock.Top); dp.Children.Add(top);
+            var status = Ui.T("", 12, false, Ui.Ok);
+            var copy = Ui.Btn("Copy to clipboard", () => { try { Clipboard.SetText(text); status.Text = "Copied."; } catch (Exception x) { status.Text = "Cannot copy: " + x.Message; } });
+            var save = Ui.Btn("Save as file…", () =>
+            {
+                var d = new Microsoft.Win32.SaveFileDialog { Filter = "Text files (*.txt)|*.txt", FileName = SafeFileName(fileName) + ".txt", AddExtension = true };
+                if (d.ShowDialog(w) != true) return;
+                try { File.WriteAllText(d.FileName, text, new System.Text.UTF8Encoding(false)); status.Text = "Saved: " + d.FileName; }
+                catch (Exception x) { status.Text = "Cannot save: " + x.Message; }
+            });
+            var close = Ui.Btn("Close", () => w.Close()); close.IsCancel = true;
+            Ui.Primary(copy);
+            var bar = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
+            var right = Ui.Row(save, copy, close); DockPanel.SetDock(right, Dock.Right); bar.Children.Add(right);
+            status.VerticalAlignment = VerticalAlignment.Center; bar.Children.Add(status);
+            DockPanel.SetDock(bar, Dock.Bottom); dp.Children.Add(bar);
+            var tb = new TextBox { Text = text, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, FontFamily = new FontFamily("Consolas"), FontSize = 12, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(4) };
+            System.Windows.Automation.AutomationProperties.SetName(tb, "Export text");
+            dp.Children.Add(tb);
+            w.Content = dp;
+            w.ShowDialog();
+        }
+
+        static string SafeFileName(string s)
+        {
+            foreach (var ch in Path.GetInvalidFileNameChars()) s = s.Replace(ch, '_');
+            s = s.Trim().TrimEnd('.');
+            return s == "" ? "TRP3 profile" : (s.Length > 80 ? s.Substring(0, 80) : s);
+        }
+
+        void ImportProfiles()
+        {
+            if (file == null) return;
+            if (!string.IsNullOrEmpty(file.ReadOnly)) { Ui.Alert(this, "This file cannot be changed: " + file.ReadOnly + "."); return; }
+            var addon = Addon();
+            var w = new Window { Title = "Import profiles", Owner = this, Width = 780, Height = 660, WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false };
+            var dp = new DockPanel { Margin = new Thickness(14) };
+            var top = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+            top.Children.Add(Ui.T("Paste one or more exported profiles, or open a file.", 0, true));
+            top.Children.Add(Ui.T("Exports from Total RP 3 in game (Character profiles → a profile's menu → Export profile) and from this editor both work. Every profile is added as a new profile of " + inst.FlavorName + " · " + inst.Account + "; your existing profiles are not changed. Nothing is written until you click Save.", 12, false, Ui.Muted));
+            var tb = new TextBox { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, FontFamily = new FontFamily("Consolas"), FontSize = 12, Height = 170, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(4), Margin = new Thickness(0, 6, 0, 0) };
+            System.Windows.Automation.AutomationProperties.SetName(tb, "Import text");
+            var open = Ui.Btn("Open file…", () =>
+            {
+                var d = new Microsoft.Win32.OpenFileDialog { Filter = "Text files (*.txt)|*.txt|All files (*.*)|*.*" };
+                if (d.ShowDialog(w) != true) return;
+                try
+                {
+                    if (new FileInfo(d.FileName).Length > 20 * 1024 * 1024) { Ui.Alert(w, "This file is too large to be a profile export."); return; }
+                    tb.Text = File.ReadAllText(d.FileName);
+                }
+                catch (Exception x) { Ui.Alert(w, "Cannot read the file: " + x.Message); }
+            });
+            var paste = Ui.Btn("Paste from clipboard", () => { try { if (Clipboard.ContainsText()) tb.Text = Clipboard.GetText(); } catch { } });
+            var r0 = Ui.Row(open, paste); r0.Margin = new Thickness(0, 6, 0, 0);
+            top.Children.Add(r0);
+            top.Children.Add(tb);
+            DockPanel.SetDock(top, Dock.Top); dp.Children.Add(top);
+
+            var found = new StackPanel();
+            var info = Ui.T("", 12, false, Ui.Muted);
+            var boxes = new List<Tuple<CheckBox, ImportItem>>();
+            var go = Ui.Primary(Ui.Btn("Import", null));
+            var cancel = Ui.Btn("Cancel", () => w.Close()); cancel.IsCancel = true;
+            var bar = Ui.Row(cancel, go); bar.HorizontalAlignment = HorizontalAlignment.Right; bar.Margin = new Thickness(0, 10, 0, 0);
+            DockPanel.SetDock(bar, Dock.Bottom); dp.Children.Add(bar);
+            DockPanel.SetDock(info, Dock.Bottom); dp.Children.Add(info);
+            var foundBox = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
+            foundBox.Children.Add(Ui.Label("Profiles found"));
+            foundBox.Children.Add(new ScrollViewer { Content = found, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 250 });
+            dp.Children.Add(foundBox);
+
+            Action update = () =>
+            {
+                int n = boxes.Count(x => x.Item1.IsChecked == true);
+                go.Content = n == 0 ? "Import" : "Import " + n + " profile" + (n == 1 ? "" : "s");
+                go.IsEnabled = n > 0;
+            };
+            Action reread = () =>
+            {
+                found.Children.Clear(); boxes.Clear();
+                var items = Exchange.Read(tb.Text);
+                if (items.Count == 0) found.Children.Add(Ui.T(tb.Text.Trim() == "" ? "Nothing yet." : "No exported profile found in this text: it must contain a \"-----BEGIN TRP3 PROFILE-----\" block.", 12, false, Ui.Muted));
+                foreach (var it in items)
+                {
+                    var problem = it.Problem;
+                    if (problem == null && it.Kind == "comp" && !file.HasCompanionList) problem = "This file has no companion list yet: log in once with Total RP 3 in this game version first.";
+                    var cbx = new CheckBox { IsChecked = problem == null, IsEnabled = problem == null, Margin = new Thickness(0, 4, 0, 0) };
+                    var tx = new TextBlock { TextWrapping = TextWrapping.Wrap };
+                    tx.Inlines.Add(new Run((it.Kind == "comp" ? "Companion: " : "Character: ") + it.Name) { FontWeight = FontWeights.SemiBold });
+                    var det = new List<string>();
+                    if (it.Flavor != "") det.Add(it.Flavor);
+                    if (it.AddonVersion != "") det.Add("Total RP 3 " + it.AddonVersion);
+                    if (it.Exported != "") det.Add("exported " + it.Exported);
+                    if (det.Count > 0) tx.Inlines.Add(new Run("   " + string.Join(" · ", det)) { Foreground = Ui.Muted });
+                    if (problem != null) tx.Inlines.Add(new Run("\n" + problem) { Foreground = Ui.Err });
+                    else if (addon.Flavor != null && it.Flavor != addon.Flavor) tx.Inlines.Add(new Run("\nMade in " + it.Flavor + ": some icons, backgrounds or music may not exist in " + inst.FlavorName + " (the Checks tab lists them).") { Foreground = Ui.Warn });
+                    cbx.Content = tx;
+                    System.Windows.Automation.AutomationProperties.SetName(cbx, (it.Kind == "comp" ? "Companion: " : "Character: ") + it.Name);
+                    cbx.Checked += (s, e) => update(); cbx.Unchecked += (s, e) => update();
+                    found.Children.Add(cbx);
+                    if (problem == null) boxes.Add(Tuple.Create(cbx, it));
+                }
+                info.Text = boxes.Count > 0 ? "Profiles whose name is already used get a number after the name." : "";
+                update();
+            };
+            tb.TextChanged += (s, e) => reread();
+            List<Profile> added = null;
+            go.Click += (s, e) =>
+            {
+                added = new List<Profile>();
+                foreach (var x in boxes.Where(x => x.Item1.IsChecked == true))
+                {
+                    var list = x.Item2.Kind == "comp" ? file.Companions : file.Profiles;
+                    var nm = x.Item2.Name.Trim();
+                    if (nm == "") nm = "Imported profile";
+                    var baseName = nm;
+                    for (int i = 2; list.Any(q => !q.Deleted && q.Name == nm); i++) nm = baseName + " (" + i + ")";
+                    var id = TrpFile.NewId(file.Profiles.Concat(file.Companions));
+                    var np = Exchange.MakeProfile(x.Item2, id, nm);
+                    list.Add(np); added.Add(np);
+                }
+                w.Close();
+            };
+            reread();
+            w.Content = dp;
+            w.Loaded += (s, e) => tb.Focus();
+            w.ShowDialog();
+            if (added == null || added.Count == 0) return;
+            var first = added[0];
+            if (first.Comp != comp) SetProfileMode(first.Comp);
+            cur = first;
+            RenderAll();
+            Ui.Alert(this, added.Count + " profile" + (added.Count == 1 ? " was" : "s were") + " added as new: " + string.Join(", ", added.Select(x => x.Label)) + ".\n\nThey are written to the file when you click Save.");
+        }
+
+        void OpenSettings()
+        {
+            var w = new Window { Title = "Settings", Owner = this, Width = 720, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize, WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false };
+            var sp = new StackPanel { Margin = new Thickness(16) };
+            sp.Children.Add(Ui.T("World of Warcraft folder", 0, true));
+            sp.Children.Add(Ui.T("The folder that contains _retail_, _classic_ and the other game versions. Total RP 3 profiles are found automatically for every version and account.", 12, false, Ui.Muted));
+            var root = new TextBox { Text = S.WowRoot, Width = 560, Padding = new Thickness(3), Margin = new Thickness(0, 6, 6, 0) };
+            var list = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 14), FontSize = 12 };
+            Action showFound = () =>
+            {
+                var found = Wow.Discover(Wow.NormalizeRoot(root.Text.Trim()));
+                list.Text = found.Count == 0 ? "No Total RP 3 profiles found in this folder." : "Found: " + string.Join(" · ", found.Select(x => x.ToString()));
+                list.Foreground = found.Count == 0 ? Ui.Err : Ui.Ok;
+            };
+            root.TextChanged += (s, e) => showFound();
+            var browse = Ui.Btn("Browse…", () =>
+            {
+                using (var d = new System.Windows.Forms.FolderBrowserDialog { Description = "World of Warcraft folder", SelectedPath = root.Text })
+                    if (d.ShowDialog() == System.Windows.Forms.DialogResult.OK) root.Text = Wow.NormalizeRoot(d.SelectedPath);
+            });
+            sp.Children.Add(Ui.Row(root, browse));
+            sp.Children.Add(list);
+            showFound();
+
+            sp.Children.Add(Ui.T("App data (settings and icon cache): " + Settings.BaseDir, 11.5, false, Ui.Muted));
+            var open = Ui.Btn("Open the app data folder", () => { try { Process.Start("explorer.exe", "\"" + Settings.BaseDir + "\""); } catch { } }, true);
+            open.HorizontalAlignment = HorizontalAlignment.Left; open.Margin = new Thickness(0, 4, 0, 0);
+            sp.Children.Add(open);
+
+            bool ok = false;
+            var bOk = Ui.Primary(Ui.Btn("OK", () => { ok = true; w.Close(); })); bOk.IsDefault = true;
+            var bNo = Ui.Btn("Cancel", () => w.Close()); bNo.IsCancel = true;
+            var r = Ui.Row(bNo, bOk); r.HorizontalAlignment = HorizontalAlignment.Right; r.Margin = new Thickness(0, 16, 0, 0);
+            sp.Children.Add(r);
+            w.Content = sp;
+            w.ShowDialog();
+            if (!ok) return;
+            var newRoot = Wow.NormalizeRoot(root.Text.Trim());
+            if (string.Equals(newRoot, S.WowRoot, StringComparison.OrdinalIgnoreCase) && inst != null) return;
+            if (AnyDirty() && !Ui.Confirm(this, "Your unsaved changes will be lost. Continue?")) return;
+            S.WowRoot = newRoot; S.Save();
+            HideBanner();
+            RefreshInstalls();
+            if (installs.Count == 0)
+            {
+                inst = null; file = null; cur = null;
+                ShowBanner("No Total RP 3 profiles found in " + S.WowRoot + ".", true, Tuple.Create("Settings", (Action)OpenSettings));
+                RenderAll();
+            }
+        }
+
+        void OnClosing(object sender, CancelEventArgs e)
+        {
+            if (Program.ShotFile == null && AnyDirty() && !Ui.Confirm(this, "You have unsaved changes. Close anyway?")) { e.Cancel = true; return; }
+            if (WindowState == WindowState.Normal) { S.Width = ActualWidth; S.Height = ActualHeight; }
+            S.Save();
+        }
+
+        // ================================================================== test screenshots (--shot file.png)
+        void TakeShot()
+        {
+            var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+            t.Tick += (s, e) =>
+            {
+                t.Stop();
+                var el = (FrameworkElement)Content;
+                var bmp = new RenderTargetBitmap((int)el.ActualWidth, (int)el.ActualHeight, 96, 96, PixelFormats.Pbgra32);
+                // paint the window background first: it is not part of the content
+                var dv = new DrawingVisual();
+                using (var dc = dv.RenderOpen())
+                {
+                    var rect = new Rect(0, 0, el.ActualWidth, el.ActualHeight);
+                    dc.DrawRectangle(Background, null, rect);
+                    dc.DrawRectangle(new VisualBrush(el), null, rect);
+                }
+                bmp.Render(dv);
+                var enc = new PngBitmapEncoder();
+                enc.Frames.Add(BitmapFrame.Create(bmp));
+                using (var fs = File.Create(Program.ShotFile)) enc.Save(fs);
+                Close();
+            };
+            t.Start();
+        }
+    }
+}
