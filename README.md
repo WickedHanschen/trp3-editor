@@ -13,6 +13,12 @@ Retail, Classic, Classic Era, Anniversary: every game version you have installed
 &nbsp;
 [![MIT license](https://img.shields.io/badge/license-MIT-4b7a3b?style=for-the-badge)](LICENSE)
 
+<br><br>
+
+<img src="docs/screenshot.png" alt="TRP3 Editor: the About tab, with the text on the left and a live preview on the right" width="900">
+
+<sub><i>Editing the About page of an example character, with the in-game look previewed live.</i></sub>
+
 </div>
 
 ---
