@@ -381,6 +381,8 @@ namespace Trp3Editor
         {
             var b = new Button { Content = s, Padding = small ? new Thickness(6, 1) : new Thickness(10, 3), Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
             if (small) b.FontSize = 12.5;
+            // a button that is only a symbol (arrows, cross, sun, moon): draw it with a symbol font
+            if (!string.IsNullOrEmpty(s) && s.Length <= 2 && s.All(c => c > 0x2000)) { b.FontFamily = Theme.Symbol; b.FontSize = small ? 13 : 15; }
             if (click != null) b.Click += (o, e) => click();
             return b;
         }
@@ -444,6 +446,7 @@ namespace Trp3Editor
         static async Task<bool> Message(Window owner, string msg, string title, bool question, string level)
         {
             var w = Dialog(title);
+            AutomationProperties.SetAutomationId(w, "message");   // how the UI tests find a message
             var sp = new StackPanel { Margin = new Thickness(18, 16, 18, 14), MaxWidth = 560 };
             var row = new DockPanel();
             var mark = new TextBlock

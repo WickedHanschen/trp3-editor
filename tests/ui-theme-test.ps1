@@ -15,7 +15,7 @@ function Find($root, $name, $type) {
     throw "Not found: $name"
 }
 function Shot($el, $file, [switch]$Front) {
-    if ($Front) { $el.SetFocus(); Start-Sleep -Milliseconds 600 }
+    if ($Front) { [Fg]::SetForegroundWindow([IntPtr]$el.Current.NativeWindowHandle) | Out-Null; Start-Sleep -Milliseconds 600 }
     $r = $el.Current.BoundingRectangle
     $bmp = New-Object System.Drawing.Bitmap ([int]$r.Width), ([int]$r.Height)
     $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen([int]$r.X, [int]$r.Y, 0, 0, $bmp.Size); $g.Dispose()

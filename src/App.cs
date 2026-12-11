@@ -210,12 +210,17 @@ namespace Trp3Editor
             btnSave = Ui.Primary(Ui.Btn("Save", DoSave)); btnSave.Padding = new Thickness(18, 3);
             right.Children.Add(btnUndo);
             right.Children.Add(btnSave);
-            var btnLight = Ui.Btn("Light", () => SetMode("light")).Tip("Light version of the theme");
-            var btnDark = Ui.Btn("Dark", () => SetMode("dark")).Tip("Dark version of the theme");
-            btnLight.Margin = new Thickness(0);
-            Action showMode = () => { Toggle(btnLight, !Trp3Editor.Theme.Current.Dark); Toggle(btnDark, Trp3Editor.Theme.Current.Dark); };
+            // one switch for the light and dark versions: it shows (and is named after) the version it switches to
+            var btnMode = Ui.Btn("", () => SetMode(Trp3Editor.Theme.Current.Dark ? "light" : "dark"));
+            btnMode.MinWidth = 34; btnMode.HorizontalContentAlignment = HorizontalAlignment.Center; btnMode.FontFamily = Trp3Editor.Theme.Symbol; btnMode.FontSize = 17; btnMode.Padding = new Thickness(8, 0);
+            Action showMode = () =>
+            {
+                bool dark = Trp3Editor.Theme.Current.Dark;
+                btnMode.Content = dark ? "☀" : "☾";
+                btnMode.Tip(dark ? "Switch to the light version of the theme" : "Switch to the dark version of the theme").Name(dark ? "Light" : "Dark");
+            };
             showMode(); Trp3Editor.Theme.Changed_ += showMode;
-            right.Children.Add(btnLight); right.Children.Add(btnDark);
+            right.Children.Add(btnMode);
             var themeMenu = new ContextMenu { Placement = PlacementMode.BottomEdgeAlignedRight };
             Button btnTheme = null;
             btnTheme = Ui.Btn("Theme ▾", () => { FillThemeMenu(themeMenu); themeMenu.Open(btnTheme); }).Tip("Change the look of the editor");

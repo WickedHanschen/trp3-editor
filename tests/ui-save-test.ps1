@@ -54,9 +54,8 @@ try {
     Invoke (Find $sum 'Save' $CT::Button)
     $end = (Get-Date).AddSeconds(15); $ok = $null
     while (-not $ok -and (Get-Date) -lt $end) {
-        # the editor's own message window: titled "TRP3 Editor", not the main window
-        $c = New-Object System.Windows.Automation.AndCondition((New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, 'TRP3 Editor')), (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $CT::Window)))
-        foreach ($w in $A::RootElement.FindAll($TS::Descendants, $c)) { if ($w.Current.ProcessId -eq $p.Id -and $w.Current.NativeWindowHandle -ne [int]$p.MainWindowHandle) { $ok = $w } }
+        $c = New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty, 'message')
+        foreach ($w in $A::RootElement.FindAll($TS::Descendants, $c)) { if ($w.Current.ProcessId -eq $p.Id) { $ok = $w } }
         Start-Sleep -Milliseconds 300
     }
     if (-not $ok) { throw 'Messaggio di conferma non trovato' }
