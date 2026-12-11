@@ -1,4 +1,4 @@
-# End-to-end GUI test on the test copies: create a companion profile, change the roleplay style,
+﻿# End-to-end GUI test on the test copies: create a companion profile, change the roleplay style,
 # write a profile note, save, verify the file. Run with Windows PowerShell 5.1. Never touches the real WoW folders.
 # Usage: ui-companion-test.ps1 -Source <a totalRP3.lua to copy into testdata>
 param([Parameter(Mandatory = $true)][string]$Source)
@@ -28,7 +28,7 @@ function FindWindow($name) {
 function MsgBox($procId) {
     $end = (Get-Date).AddSeconds(10)
     while ((Get-Date) -lt $end) {
-        foreach ($w in $A::RootElement.FindAll($TS::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, '#32770')))) { if ($w.Current.ProcessId -eq $procId) { return $w } }
+        foreach ($w in $A::RootElement.FindAll($TS::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty, 'message')))) { if ($w.Current.ProcessId -eq $procId) { return $w } }
         Start-Sleep -Milliseconds 250
     }
     throw 'Message box not found'

@@ -25,7 +25,7 @@ try {
     Start-Sleep -Seconds 1.5
     $ph = Find $win ('Appearance ' + [char]0xB7 + ' PH') $CT::Text
     Write-Host ('Template 3 editor shown: ' + [bool]$ph)
-    $dirty = Find $win '1 profile with unsaved changes' $CT::Text
+    $dirty = Find $win '1 profile not saved' $CT::Text
     Write-Host ('Profile marked as changed: ' + [bool]$dirty)
     $tx = Find $win 'Appearance text' $CT::Edit
     $tx.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('typed from the UI test')

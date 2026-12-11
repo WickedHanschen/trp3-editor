@@ -32,7 +32,7 @@ function FindWindow($name) {
 function MsgBox($procId) {
     $end = (Get-Date).AddSeconds(10)
     while ((Get-Date) -lt $end) {
-        foreach ($w in $A::RootElement.FindAll($TS::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, '#32770')))) { if ($w.Current.ProcessId -eq $procId) { return $w } }
+        foreach ($w in $A::RootElement.FindAll($TS::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty, 'message')))) { if ($w.Current.ProcessId -eq $procId) { return $w } }
         Start-Sleep -Milliseconds 250
     }
     throw 'Message box not found'
@@ -60,7 +60,7 @@ try {
 
     (Find $win 'Checks' $CT::TabItem).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
     Start-Sleep -Seconds 1
-    Invoke (Find $win $orig $CT::Hyperlink)
+    Invoke (Find $win $orig $CT::Button)   # the profile links of the Checks tab
     Start-Sleep -Seconds 1
 
     # the confirmation is modal: click in a background runspace, then press Yes in the message box
@@ -68,7 +68,7 @@ try {
     $ps = [powershell]::Create(); [void]$ps.AddScript({ param($i) $i.Invoke() }).AddArgument($inv); [void]$ps.BeginInvoke()
     $mb = MsgBox $p.Id
     Write-Host ('Confirmation: ' + (Texts $mb))
-    [void][W.U]::SendMessage([W.U]::GetDlgItem([IntPtr]$mb.Current.NativeWindowHandle, 6), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)   # BM_CLICK on IDYES
+    Invoke (Find $mb 'Yes' $CT::Button)
     Start-Sleep -Seconds 1
     Write-Host ('Marked for deletion: ' + [bool](Find $win 'This profile will be deleted when you save.' $CT::Text))
 

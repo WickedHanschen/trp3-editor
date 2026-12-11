@@ -206,7 +206,9 @@ namespace Trp3Editor
             return d;
         }
 
-        static readonly Dictionary<string, SolidColorBrush> brushes = Roles.ToDictionary(r => r, r => new SolidColorBrush(Colors.Gray));
+        // colours worked out from the palette: hover and pressed states of the primary button, disabled buttons
+        static readonly string[] Derived = { "PriHover", "PriPress", "BtnOff" };
+        static readonly Dictionary<string, SolidColorBrush> brushes = Roles.Concat(Derived).ToDictionary(r => r, r => new SolidColorBrush(Colors.Gray));
         public static SolidColorBrush B(string role) { return brushes[role]; }
 
         public static readonly SolidColorBrush Bg = B("Bg"), Panel = B("Panel"), Card = B("Card"), CardLine = B("CardLine"), Line = B("Line"),
@@ -216,7 +218,7 @@ namespace Trp3Editor
             Sel = B("Sel"), Link = B("Link");
 
         public static ThemeDef Current { get; private set; }
-        public static FontFamily Head, Body, Mono;
+        public static FontFamily Head, Body, Mono, Symbol;
         public const double BodySize = 14.5;
         public static event Action Changed_;
 
@@ -235,7 +237,7 @@ namespace Trp3Editor
         // before the theme's, so these replace them in every control.
         static readonly Dictionary<string, string> FluentKeys = new Dictionary<string, string>
         {
-            ["Btn"] = "ButtonBackground ButtonBackgroundDisabled ToggleButtonBackground ToggleButtonBackgroundDisabled",
+            ["Btn"] = "ButtonBackground ToggleButtonBackground",
             ["Hover"] = "ButtonBackgroundPointerOver ToggleButtonBackgroundPointerOver ComboBoxItemBackgroundPointerOver MenuFlyoutItemBackgroundPointerOver "
                 + "TabItemHeaderBackgroundUnselectedPointerOver TabItemHeaderBackgroundUnselectedPressed TabItemHeaderBackgroundSelected TabItemHeaderBackgroundSelectedPointerOver "
                 + "TabItemHeaderBackgroundSelectedPressed ComboBoxBackgroundPointerOver ExpanderHeaderBackgroundPointerOver",
@@ -243,10 +245,10 @@ namespace Trp3Editor
                 + "ComboBoxItemBackgroundSelected ComboBoxItemBackgroundSelectedPointerOver ComboBoxItemBackgroundSelectedPressed ComboBoxItemBackgroundPressed "
                 + "MenuFlyoutItemBackgroundPressed ComboBoxBackgroundPressed TextControlSelectionHighlightColor",
             ["BtnText"] = "ButtonForeground ButtonForegroundPointerOver ButtonForegroundPressed ToggleButtonForeground ToggleButtonForegroundPointerOver ToggleButtonForegroundPressed",
-            ["Muted"] = "ButtonForegroundDisabled TextControlPlaceholderForeground ComboBoxPlaceHolderForeground TabItemHeaderForegroundUnselected ComboBoxItemForegroundDisabled "
+            ["Muted"] = "ButtonForegroundDisabled AccentButtonForegroundDisabled TextControlPlaceholderForeground ComboBoxPlaceHolderForeground TabItemHeaderForegroundUnselected ComboBoxItemForegroundDisabled "
                 + "MenuFlyoutItemForegroundDisabled TextControlForegroundDisabled ComboBoxForegroundDisabled ToggleButtonForegroundDisabled CheckBoxForegroundUncheckedDisabled "
                 + "CheckBoxForegroundCheckedDisabled TabItemHeaderForegroundDisabled ComboBoxDropDownGlyphForegroundDisabled",
-            ["Line"] = "ButtonBorderBrush ButtonBorderBrushDisabled ToggleButtonBorderBrush MenuFlyoutPresenterBorderBrush ComboBoxDropDownBorderBrush ToolTipBorderBrush "
+            ["Line"] = "ButtonBorderBrush ButtonBorderBrushDisabled AccentButtonBorderBrushDisabled ToggleButtonBorderBrush MenuFlyoutPresenterBorderBrush ComboBoxDropDownBorderBrush ToolTipBorderBrush "
                 + "ExpanderHeaderBorderBrush ExpanderContentBorderBrush",
             ["Accent"] = "ButtonBorderBrushPointerOver ButtonBorderBrushPressed ToggleButtonBorderBrushPointerOver ToggleButtonBorderBrushChecked ToggleButtonBorderBrushCheckedPointerOver "
                 + "ToggleButtonForegroundChecked ToggleButtonForegroundCheckedPointerOver TextControlBorderBrushPointerOver TextControlBorderBrushFocused "
@@ -269,17 +271,24 @@ namespace Trp3Editor
                 + "CheckBoxForegroundUncheckedPointerOver CheckBoxForegroundUncheckedPressed CheckBoxForegroundCheckedPointerOver CheckBoxForegroundCheckedPressed "
                 + "ExpanderHeaderForeground ExpanderHeaderForegroundPointerOver ExpanderHeaderForegroundPressed",
             ["Panel"] = "ComboBoxDropDownBackground MenuFlyoutPresenterBackground ToolTipBackground",
-            ["Pri"] = "AccentButtonBackground AccentButtonBackgroundPointerOver AccentButtonBackgroundPressed AccentButtonBackgroundDisabled AccentButtonBorderBrush "
-                + "AccentButtonBorderBrushPointerOver AccentButtonBorderBrushPressed AccentButtonBorderBrushDisabled",
-            ["PriText"] = "AccentButtonForeground AccentButtonForegroundPointerOver AccentButtonForegroundPressed AccentButtonForegroundDisabled",
+            ["Pri"] = "AccentButtonBackground AccentButtonBorderBrush",
+            ["PriHover"] = "AccentButtonBackgroundPointerOver AccentButtonBorderBrushPointerOver",
+            ["PriPress"] = "AccentButtonBackgroundPressed AccentButtonBorderBrushPressed",
+            ["PriText"] = "AccentButtonForeground AccentButtonForegroundPointerOver AccentButtonForegroundPressed",
+            // a disabled button, primary or not, must look disabled: flat background, muted text
+            ["BtnOff"] = "ButtonBackgroundDisabled ToggleButtonBackgroundDisabled AccentButtonBackgroundDisabled",
             ["Scroll"] = "ScrollBarThumbFillDisabled",
         };
 
         /// <summary>Once at start-up: fonts, resources, styles.</summary>
         public static void Init(Application app, string key, string mode)
         {
-            Head = new FontFamily("avares://TRP3Editor/Assets/Fonts#Cinzel");
-            Body = new FontFamily("avares://TRP3Editor/Assets/Fonts#EB Garamond");
+            // symbols the embedded fonts lack (arrows, sun and moon, check marks) come from a plain symbol font,
+            // not from the colour emoji font the system would pick otherwise
+            const string symbols = ", Segoe UI Symbol, Apple Symbols, DejaVu Sans, Noto Sans Symbols 2, Noto Sans Symbols";
+            Head = new FontFamily("avares://TRP3Editor/Assets/Fonts#Cinzel" + symbols);
+            Body = new FontFamily("avares://TRP3Editor/Assets/Fonts#EB Garamond" + symbols);
+            Symbol = new FontFamily("Segoe UI Symbol, Apple Symbols, DejaVu Sans, Noto Sans Symbols 2, Noto Sans Symbols");
             Mono = new FontFamily("Cascadia Mono, Consolas, Menlo, DejaVu Sans Mono, Liberation Mono, monospace");
             var res = app.Resources;
             foreach (var r in Roles) res[r] = brushes[r];
@@ -325,6 +334,11 @@ namespace Trp3Editor
         {
             Current = Find(key, mode);
             foreach (var r in Roles) brushes[r].Color = Current.C[r];
+            var pri = Current.C["Pri"];
+            Color toLight = Colors.White, toDark = Colors.Black;
+            brushes["PriHover"].Color = Mix(pri, Current.Dark ? toLight : toDark, Current.Dark ? 0.16 : 0.10);
+            brushes["PriPress"].Color = Mix(pri, Current.Dark ? toDark : toLight, Current.Dark ? 0.14 : 0.12);
+            brushes["BtnOff"].Color = Mix(Current.C["Btn"], Current.C["Bg"], 0.5);
             var app = Application.Current;
             if (app != null)
             {
