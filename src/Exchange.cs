@@ -28,18 +28,18 @@ namespace Trp3Editor
         public static AddonInfo Read(string flavorDir, string flavorFolderName)
         {
             var a = new AddonInfo();
-            var dir = Path.Combine(flavorDir ?? "", "Interface", "AddOns", "totalRP3");
+            var dir = Fs.Find(flavorDir ?? "", false, Wow.AddonDir) ?? Path.Combine(flavorDir ?? "", "Interface", "AddOns", "totalRP3");
             string gameType = null;
             try
             {
-                var toc = Path.Combine(dir, "totalRP3.toc");
+                var toc = Fs.Child(dir, "totalRP3.toc", false) ?? Path.Combine(dir, "totalRP3.toc");
                 if (File.Exists(toc))
                     foreach (var l in File.ReadLines(toc))
                     {
                         var m = Regex.Match(l, "^## Version:\\s*(.+?)\\s*$"); if (m.Success) a.Display = m.Groups[1].Value;
                         m = Regex.Match(l, "^## X-GameType:\\s*(\\S+)"); if (m.Success) gameType = m.Groups[1].Value;
                     }
-                var g = Path.Combine(dir, "Core", "Globals.lua");
+                var g = Fs.Find(dir, true, "Core", "Globals.lua") ?? Path.Combine(dir, "Core", "Globals.lua");
                 if (File.Exists(g))
                     foreach (var l in File.ReadLines(g))
                     {

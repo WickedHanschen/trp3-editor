@@ -1,4 +1,4 @@
-# End-to-end test of the GUI on the test copies: edit CU, save through the summary dialog, verify the file.
+﻿# End-to-end test of the GUI on the test copies: edit CU, save through the summary dialog, verify the file.
 # Run with Windows PowerShell 5.1. Never touches the real WoW folders.
 # Usage: ui-save-test.ps1 -Source <a totalRP3.lua to copy into testdata>
 param([Parameter(Mandatory = $true)][string]$Source)
@@ -36,7 +36,7 @@ function FindWindow($name, [int]$timeout = 10) {
 function Invoke($e) { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
 $CT = [System.Windows.Automation.ControlType]
 
-$p = Start-Process -FilePath (Join-Path $app 'build\TRP3 Editor.exe') -ArgumentList @('--settings', ('"' + (Join-Path $app 'testdata\settings.json') + '"')) -PassThru
+$p = Start-Process -FilePath (Join-Path $app 'build\win-x64\TRP3 Editor.exe') -ArgumentList @('--settings', ('"' + (Join-Path $app 'testdata\settings.json') + '"')) -PassThru
 try {
     $end = (Get-Date).AddSeconds(20)
     while ($p.MainWindowHandle -eq 0 -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 300; $p.Refresh() }
@@ -54,8 +54,9 @@ try {
     Invoke (Find $sum 'Save' $CT::Button)
     $end = (Get-Date).AddSeconds(15); $ok = $null
     while (-not $ok -and (Get-Date) -lt $end) {
-        $c = New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, '#32770')
-        foreach ($w in $A::RootElement.FindAll($TS::Descendants, $c)) { if ($w.Current.ProcessId -eq $p.Id) { $ok = $w } }
+        # the editor's own message window: titled "TRP3 Editor", not the main window
+        $c = New-Object System.Windows.Automation.AndCondition((New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, 'TRP3 Editor')), (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $CT::Window)))
+        foreach ($w in $A::RootElement.FindAll($TS::Descendants, $c)) { if ($w.Current.ProcessId -eq $p.Id -and $w.Current.NativeWindowHandle -ne [int]$p.MainWindowHandle) { $ok = $w } }
         Start-Sleep -Milliseconds 300
     }
     if (-not $ok) { throw 'Messaggio di conferma non trovato' }

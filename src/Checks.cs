@@ -95,15 +95,15 @@ namespace Trp3Editor
         /// <summary>TRP3's tiled backgrounds (index → texture), read from the installed addon (Core\UITools.lua).</summary>
         public static List<KeyValuePair<int, string>> LoadBackgrounds(string root, string flavorDir)
         {
-            const string rel = "Interface\\AddOns\\totalRP3\\Core\\UITools.lua";
+            var rel = Wow.AddonDir.Concat(new[] { "Core", "UITools.lua" }).ToArray();
             var cands = new List<string>();
-            if (flavorDir != null) cands.Add(System.IO.Path.Combine(flavorDir, rel));
-            try { if (root != null) cands.AddRange(System.IO.Directory.GetDirectories(root, "_*_").Select(d => System.IO.Path.Combine(d, rel))); } catch { }
+            if (flavorDir != null) cands.Add(Fs.Find(flavorDir, true, rel));
+            try { if (root != null) cands.AddRange(System.IO.Directory.GetDirectories(root, "_*_").Select(d => Fs.Find(d, true, rel))); } catch { }
             foreach (var f in cands)
             {
                 try
                 {
-                    if (!System.IO.File.Exists(f)) continue;
+                    if (f == null || !System.IO.File.Exists(f)) continue;
                     var list = new List<KeyValuePair<int, string>>();
                     foreach (Match m in Regex.Matches(System.IO.File.ReadAllText(f), "\\[(\\d+)\\]\\s*=\\s*\\{\\s*bgFile\\s*=\\s*\"([^\"]+)\""))
                         list.Add(new KeyValuePair<int, string>(int.Parse(m.Groups[1].Value), m.Groups[2].Value.Replace("\\\\", "\\")));

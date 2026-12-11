@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Console self-test of the core logic (no UI): SelfTest <copy of totalRP3.lua> <work dir> - [icon list] [flavor folder] -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="SelfTest.cs" />
+    <Compile Include="..\src\Lua.cs;..\src\Core.cs;..\src\Checks.cs;..\src\Exchange.cs" />
+  </ItemGroup>
+</Project>

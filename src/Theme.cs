@@ -1,15 +1,18 @@
-// Visual themes: three palettes, the fonts and the control styles shared by every window.
+// Visual themes: the palettes, the fonts and the control styles shared by every window.
 // Brushes are single mutable instances: switching theme changes their colours in place,
 // so everything already on screen follows without being rebuilt.
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Windows;
-using System.Windows.Interop;
-using System.Windows.Markup;
-using System.Windows.Media;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Controls.Presenters;
+using Avalonia.Controls.Primitives;
+using Avalonia.Input;
+using Avalonia.Media;
+using Avalonia.Styling;
 
 namespace Trp3Editor
 {
@@ -87,7 +90,7 @@ namespace Trp3Editor
         }
 
         // ------------------------------------------------------------------ class themes
-        static Color Hex(string h) { return (Color)ColorConverter.ConvertFromString("#" + h); }
+        static Color Hex(string h) { return Color.Parse("#" + h); }
         static Color Mix(Color a, Color b, double t)
         {
             return Color.FromRgb((byte)Math.Round(a.R + (b.R - a.R) * t), (byte)Math.Round(a.G + (b.G - a.G) * t), (byte)Math.Round(a.B + (b.B - a.B) * t));
@@ -198,7 +201,7 @@ namespace Trp3Editor
             foreach (var p in pairs)
             {
                 var kv = p.Split(' ');
-                d.C[kv[0]] = (Color)ColorConverter.ConvertFromString("#" + kv[1]);
+                d.C[kv[0]] = Color.Parse("#" + kv[1]);
             }
             return d;
         }
@@ -210,11 +213,10 @@ namespace Trp3Editor
             Text = B("Text"), Muted = B("Muted"), Accent = B("Accent"), Input = B("Input"), InputLine = B("InputLine"),
             Err = B("Err"), Warn = B("Warn"), Info = B("Info"), Ok = B("Ok"), Changed = B("Changed"),
             BannerErr = B("BannerErr"), BannerWarn = B("BannerWarn"), DiffDel = B("DiffDel"), DiffAdd = B("DiffAdd"), CodeBg = B("CodeBg"),
-            Sel = B("Sel");
+            Sel = B("Sel"), Link = B("Link");
 
         public static ThemeDef Current { get; private set; }
-        public static FontFamily Head, Body;
-        public static bool FontsEmbedded;
+        public static FontFamily Head, Body, Mono;
         public const double BodySize = 14.5;
         public static event Action Changed_;
 
@@ -229,74 +231,127 @@ namespace Trp3Editor
             return All.First(t => t.Key == key && t.Dark == dark);
         }
 
-        /// <summary>Once at start-up: fonts, styles, window hooks.</summary>
+        // The Fluent theme's own brushes, given the colours of a role. Application resources come
+        // before the theme's, so these replace them in every control.
+        static readonly Dictionary<string, string> FluentKeys = new Dictionary<string, string>
+        {
+            ["Btn"] = "ButtonBackground ButtonBackgroundDisabled ToggleButtonBackground ToggleButtonBackgroundDisabled",
+            ["Hover"] = "ButtonBackgroundPointerOver ToggleButtonBackgroundPointerOver ComboBoxItemBackgroundPointerOver MenuFlyoutItemBackgroundPointerOver "
+                + "TabItemHeaderBackgroundUnselectedPointerOver TabItemHeaderBackgroundUnselectedPressed TabItemHeaderBackgroundSelected TabItemHeaderBackgroundSelectedPointerOver "
+                + "TabItemHeaderBackgroundSelectedPressed ComboBoxBackgroundPointerOver ExpanderHeaderBackgroundPointerOver",
+            ["Sel"] = "ButtonBackgroundPressed ToggleButtonBackgroundPressed ToggleButtonBackgroundChecked ToggleButtonBackgroundCheckedPointerOver ToggleButtonBackgroundCheckedPressed "
+                + "ComboBoxItemBackgroundSelected ComboBoxItemBackgroundSelectedPointerOver ComboBoxItemBackgroundSelectedPressed ComboBoxItemBackgroundPressed "
+                + "MenuFlyoutItemBackgroundPressed ComboBoxBackgroundPressed TextControlSelectionHighlightColor",
+            ["BtnText"] = "ButtonForeground ButtonForegroundPointerOver ButtonForegroundPressed ToggleButtonForeground ToggleButtonForegroundPointerOver ToggleButtonForegroundPressed",
+            ["Muted"] = "ButtonForegroundDisabled TextControlPlaceholderForeground ComboBoxPlaceHolderForeground TabItemHeaderForegroundUnselected ComboBoxItemForegroundDisabled "
+                + "MenuFlyoutItemForegroundDisabled TextControlForegroundDisabled ComboBoxForegroundDisabled ToggleButtonForegroundDisabled CheckBoxForegroundUncheckedDisabled "
+                + "CheckBoxForegroundCheckedDisabled TabItemHeaderForegroundDisabled ComboBoxDropDownGlyphForegroundDisabled",
+            ["Line"] = "ButtonBorderBrush ButtonBorderBrushDisabled ToggleButtonBorderBrush MenuFlyoutPresenterBorderBrush ComboBoxDropDownBorderBrush ToolTipBorderBrush "
+                + "ExpanderHeaderBorderBrush ExpanderContentBorderBrush",
+            ["Accent"] = "ButtonBorderBrushPointerOver ButtonBorderBrushPressed ToggleButtonBorderBrushPointerOver ToggleButtonBorderBrushChecked ToggleButtonBorderBrushCheckedPointerOver "
+                + "ToggleButtonForegroundChecked ToggleButtonForegroundCheckedPointerOver TextControlBorderBrushPointerOver TextControlBorderBrushFocused "
+                + "ComboBoxBorderBrushPointerOver ComboBoxBorderBrushPressed ComboBoxBackgroundBorderBrushFocused ComboBoxDropDownGlyphForeground ComboBoxDropDownGlyphForegroundFocused "
+                + "ComboBoxDropDownGlyphForegroundFocusedPressed ComboBoxItemBorderBrushSelected ComboBoxItemBorderBrushSelectedPointerOver ComboBoxItemBorderBrushSelectedPressed "
+                + "TabItemHeaderForegroundSelected TabItemHeaderForegroundSelectedPointerOver TabItemHeaderForegroundSelectedPressed TabItemHeaderSelectedPipeFill "
+                + "CheckBoxCheckBackgroundStrokeUncheckedPointerOver CheckBoxCheckBackgroundStrokeCheckedPointerOver CheckBoxCheckBackgroundStrokeCheckedPressed "
+                + "CheckBoxCheckGlyphForegroundChecked CheckBoxCheckGlyphForegroundCheckedPointerOver CheckBoxCheckGlyphForegroundCheckedPressed "
+                + "SliderThumbBackground SliderThumbBackgroundPointerOver SliderThumbBackgroundPressed SliderTrackValueFill SliderTrackValueFillPointerOver SliderTrackValueFillPressed "
+                + "ScrollBarThumbFillPointerOver ScrollBarThumbFillPressed ExpanderChevronForeground ExpanderChevronForegroundPointerOver",
+            ["Input"] = "TextControlBackground TextControlBackgroundPointerOver TextControlBackgroundFocused TextControlBackgroundDisabled ComboBoxBackground ComboBoxBackgroundDisabled "
+                + "ComboBoxBackgroundUnfocused CheckBoxCheckBackgroundFillUnchecked CheckBoxCheckBackgroundFillUncheckedPointerOver CheckBoxCheckBackgroundFillUncheckedPressed "
+                + "CheckBoxCheckBackgroundFillChecked CheckBoxCheckBackgroundFillCheckedPointerOver CheckBoxCheckBackgroundFillCheckedPressed",
+            ["InputLine"] = "TextControlBorderBrush TextControlBorderBrushDisabled ComboBoxBorderBrush ComboBoxBorderBrushDisabled CheckBoxCheckBackgroundStrokeUnchecked "
+                + "CheckBoxCheckBackgroundStrokeUncheckedPressed SliderTrackFill SliderTrackFillPointerOver SliderTrackFillPressed SliderTickBarFill",
+            ["Text"] = "TextControlForeground TextControlForegroundPointerOver TextControlForegroundFocused ComboBoxForeground ComboBoxForegroundFocused ComboBoxForegroundFocusedPressed "
+                + "ComboBoxItemForeground ComboBoxItemForegroundPointerOver ComboBoxItemForegroundPressed ComboBoxItemForegroundSelected ComboBoxItemForegroundSelectedPointerOver "
+                + "ComboBoxItemForegroundSelectedPressed MenuFlyoutItemForeground MenuFlyoutItemForegroundPointerOver MenuFlyoutItemForegroundPressed ToolTipForeground "
+                + "TabItemHeaderForegroundUnselectedPointerOver TabItemHeaderForegroundUnselectedPressed CheckBoxForegroundUnchecked CheckBoxForegroundChecked "
+                + "CheckBoxForegroundUncheckedPointerOver CheckBoxForegroundUncheckedPressed CheckBoxForegroundCheckedPointerOver CheckBoxForegroundCheckedPressed "
+                + "ExpanderHeaderForeground ExpanderHeaderForegroundPointerOver ExpanderHeaderForegroundPressed",
+            ["Panel"] = "ComboBoxDropDownBackground MenuFlyoutPresenterBackground ToolTipBackground",
+            ["Pri"] = "AccentButtonBackground AccentButtonBackgroundPointerOver AccentButtonBackgroundPressed AccentButtonBackgroundDisabled AccentButtonBorderBrush "
+                + "AccentButtonBorderBrushPointerOver AccentButtonBorderBrushPressed AccentButtonBorderBrushDisabled",
+            ["PriText"] = "AccentButtonForeground AccentButtonForegroundPointerOver AccentButtonForegroundPressed AccentButtonForegroundDisabled",
+            ["Scroll"] = "ScrollBarThumbFillDisabled",
+        };
+
+        /// <summary>Once at start-up: fonts, resources, styles.</summary>
         public static void Init(Application app, string key, string mode)
         {
-            LoadFonts();
+            Head = new FontFamily("avares://TRP3Editor/Assets/Fonts#Cinzel");
+            Body = new FontFamily("avares://TRP3Editor/Assets/Fonts#EB Garamond");
+            Mono = new FontFamily("Cascadia Mono, Consolas, Menlo, DejaVu Sans Mono, Liberation Mono, monospace");
             var res = app.Resources;
-            res["HeadFont"] = Head;
-            res["BodyFont"] = Body;
-            res.MergedDictionaries.Add((ResourceDictionary)XamlReader.Parse(StylesXaml));
-            EventManager.RegisterClassHandler(typeof(Window), FrameworkElement.LoadedEvent, new RoutedEventHandler((s, e) => { if (e.OriginalSource is Window) Caption((Window)s); }));
+            foreach (var r in Roles) res[r] = brushes[r];
+            foreach (var kv in FluentKeys) foreach (var k in kv.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries)) res[k] = brushes[kv.Key];
+            res["ControlCornerRadius"] = new CornerRadius(3);
+            res["TabItemHeaderFontSize"] = 14.0;
+            res["TabItemMinHeight"] = 34.0;
+            res["ToolTipContentThemeFontSize"] = 13.5;
+            app.Styles.Add(Styles());
             Apply(key, mode);
+        }
+
+        static Style S<T>(Func<Selector, Selector> sel, params (AvaloniaProperty p, object v)[] setters)
+        {
+            var s = new Style(x => sel(x));
+            foreach (var (p, v) in setters) s.Setters.Add(new Setter(p, v));
+            return s;
+        }
+
+        static Styles Styles()
+        {
+            var st = new Styles();
+            st.Add(S<Window>(x => x.Is<Window>(), (TemplatedControl.BackgroundProperty, Bg), (TemplatedControl.ForegroundProperty, Text),
+                (TemplatedControl.FontFamilyProperty, Body), (TemplatedControl.FontSizeProperty, BodySize)));
+            st.Add(S<Button>(x => x.OfType<Button>(), (Button.PaddingProperty, new Thickness(10, 3)), (Button.MinHeightProperty, 0.0)));
+            st.Add(S<Button>(x => x.OfType<Button>().Class("accent"), (Button.FontWeightProperty, FontWeight.SemiBold)));
+            // a link: text only, in the link colour
+            st.Add(S<Button>(x => x.OfType<Button>().Class("link"), (Button.BackgroundProperty, Brushes.Transparent), (Button.BorderThicknessProperty, new Thickness(0)),
+                (Button.PaddingProperty, new Thickness(0)), (Button.ForegroundProperty, Link), (Button.CursorProperty, new Cursor(StandardCursorType.Hand))));
+            foreach (var state in new[] { ":pointerover", ":pressed" })
+                st.Add(S<ContentPresenter>(x => x.OfType<Button>().Class("link").Class(state).Template().OfType<ContentPresenter>().Name("PART_ContentPresenter"),
+                    (ContentPresenter.BackgroundProperty, Brushes.Transparent), (ContentPresenter.ForegroundProperty, Accent)));
+            st.Add(S<TextBox>(x => x.OfType<TextBox>(), (TextBox.MinHeightProperty, 26.0), (TextBox.PaddingProperty, new Thickness(4, 3))));
+            st.Add(S<ComboBox>(x => x.OfType<ComboBox>(), (ComboBox.MinHeightProperty, 26.0), (ComboBox.PaddingProperty, new Thickness(8, 3, 6, 3))));
+            st.Add(S<ComboBoxItem>(x => x.OfType<ComboBoxItem>(), (ComboBoxItem.PaddingProperty, new Thickness(8, 4))));
+            st.Add(S<TabItem>(x => x.OfType<TabItem>(), (TabItem.FontFamilyProperty, Head), (TabItem.FontSizeProperty, 14.0), (TabItem.PaddingProperty, new Thickness(12, 2))));
+            st.Add(S<CheckBox>(x => x.OfType<CheckBox>(), (CheckBox.MinHeightProperty, 22.0)));
+            st.Add(S<MenuItem>(x => x.OfType<MenuItem>(), (MenuItem.FontFamilyProperty, Body), (MenuItem.FontSizeProperty, BodySize)));
+            return st;
         }
 
         public static void Apply(string key, string mode)
         {
             Current = Find(key, mode);
-            // code-built elements share the mutable brushes; styles read application resources,
-            // which WPF freezes, so they get fresh frozen copies
-            var res = Application.Current != null ? Application.Current.Resources : null;
-            foreach (var r in Roles)
+            foreach (var r in Roles) brushes[r].Color = Current.C[r];
+            var app = Application.Current;
+            if (app != null)
             {
-                brushes[r].Color = Current.C[r];
-                if (res != null) { var fb = new SolidColorBrush(Current.C[r]); fb.Freeze(); res[r] = fb; }
-            }
-            if (Application.Current != null) foreach (Window w in Application.Current.Windows) Caption(w);
-            if (Changed_ != null) Changed_();
-        }
-
-        // ------------------------------------------------------------------ fonts
-        // Cinzel and EB Garamond (SIL Open Font License) are embedded in the exe when the build finds them
-        // in the fonts folder; they are written next to the settings and loaded from there.
-        static void LoadFonts()
-        {
-            Head = new FontFamily("Palatino Linotype, Book Antiqua, Georgia");
-            Body = new FontFamily("Palatino Linotype, Book Antiqua, Georgia");
-            try
-            {
-                var asm = typeof(Theme).Assembly;
-                var names = asm.GetManifestResourceNames().Where(n => n.StartsWith("font.") && n.EndsWith(".ttf")).ToList();
-                if (names.Count == 0) return;
-                var dir = Path.Combine(Settings.BaseDir, "fonts");
-                Directory.CreateDirectory(dir);
-                foreach (var n in names)
+                app.RequestedThemeVariant = Current.Dark ? ThemeVariant.Dark : ThemeVariant.Light;
+                var a = Current.C["Accent"];
+                app.Resources["SystemAccentColor"] = a;
+                for (int i = 1; i <= 3; i++)
                 {
-                    var f = Path.Combine(dir, n.Substring(5));
-                    using (var s = asm.GetManifestResourceStream(n))
-                    {
-                        if (File.Exists(f) && new FileInfo(f).Length == s.Length) continue;
-                        using (var o = File.Create(f)) s.CopyTo(o);
-                    }
+                    app.Resources["SystemAccentColorDark" + i] = Mix(a, Colors.Black, 0.15 * i);
+                    app.Resources["SystemAccentColorLight" + i] = Mix(a, Colors.White, 0.15 * i);
                 }
-                var uri = new Uri(dir.TrimEnd('\\') + "\\");
-                bool head = names.Any(n => n.Contains("Cinzel")), body = names.Any(n => n.Contains("Garamond"));
-                if (head) Head = new FontFamily(uri, "./#Cinzel, Palatino Linotype, Georgia");
-                if (body) Body = new FontFamily(uri, "./#EB Garamond, Palatino Linotype, Georgia");
-                FontsEmbedded = head && body;
+                app.Resources["ScrollBarThumbBackgroundColor"] = Current.C["Scroll"];
+                if (app.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime d) foreach (var w in d.Windows) Caption(w);
             }
-            catch { }
+            Changed_?.Invoke();
         }
 
-        // ------------------------------------------------------------------ title bar colours (Windows 10 2004+ / 11)
+        // ------------------------------------------------------------------ title bar colours (Windows 11)
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
-        static void Caption(Window w)
+        public static void Caption(Window w)
         {
+            if (!OperatingSystem.IsWindows() || Current == null) return;
             try
             {
-                var h = new WindowInteropHelper(w).Handle;
-                if (h == IntPtr.Zero || Current == null) return;
+                var h = w.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                if (h == IntPtr.Zero) return;
                 int dark = Current.Dark ? 1 : 0;
                 DwmSetWindowAttribute(h, 20, ref dark, 4);
                 Func<Color, int> rgb = c => c.R | (c.G << 8) | (c.B << 16);
@@ -307,336 +362,5 @@ namespace Trp3Editor
             }
             catch { }
         }
-
-        // ------------------------------------------------------------------ control styles
-        const string StylesXaml = @"
-<ResourceDictionary xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
-
-  <Style TargetType='Window'>
-    <Setter Property='Background' Value='{DynamicResource Bg}'/>
-    <Setter Property='Foreground' Value='{DynamicResource Text}'/>
-    <Setter Property='FontFamily' Value='{DynamicResource BodyFont}'/>
-    <Setter Property='FontSize' Value='14.5'/>
-  </Style>
-
-  <Style TargetType='ToolTip'>
-    <Setter Property='Background' Value='{DynamicResource Panel}'/>
-    <Setter Property='Foreground' Value='{DynamicResource Text}'/>
-    <Setter Property='BorderBrush' Value='{DynamicResource Line}'/>
-    <Setter Property='FontFamily' Value='{DynamicResource BodyFont}'/>
-    <Setter Property='FontSize' Value='13.5'/>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='ToolTip'>
-        <Border Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='1' CornerRadius='3' Padding='8,5'>
-          <ContentPresenter/>
-        </Border>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-
-  <Style TargetType='Hyperlink'>
-    <Setter Property='Foreground' Value='{DynamicResource Link}'/>
-  </Style>
-
-  <Style TargetType='Button'>
-    <Setter Property='Foreground' Value='{DynamicResource BtnText}'/>
-    <Setter Property='Background' Value='{DynamicResource Btn}'/>
-    <Setter Property='BorderBrush' Value='{DynamicResource Line}'/>
-    <Setter Property='BorderThickness' Value='1'/>
-    <Setter Property='Padding' Value='10,3'/>
-    <Setter Property='SnapsToDevicePixels' Value='True'/>
-    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='Button'>
-        <Border x:Name='b' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}' CornerRadius='3' Padding='{TemplateBinding Padding}'>
-          <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center' RecognizesAccessKey='True'/>
-        </Border>
-        <ControlTemplate.Triggers>
-          <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='b' Property='BorderBrush' Value='{DynamicResource Accent}'/></Trigger>
-          <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='b' Property='BorderBrush' Value='{DynamicResource Accent}'/></Trigger>
-          <Trigger Property='IsPressed' Value='True'><Setter TargetName='b' Property='Background' Value='{DynamicResource Sel}'/></Trigger>
-          <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='0.45'/></Trigger>
-        </ControlTemplate.Triggers>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-
-  <Style x:Key='Primary' TargetType='Button' BasedOn='{StaticResource {x:Type Button}}'>
-    <Setter Property='Background' Value='{DynamicResource Pri}'/>
-    <Setter Property='Foreground' Value='{DynamicResource PriText}'/>
-    <Setter Property='BorderBrush' Value='{DynamicResource Pri}'/>
-    <Setter Property='FontWeight' Value='SemiBold'/>
-  </Style>
-
-  <Style TargetType='TextBox'>
-    <Setter Property='Foreground' Value='{DynamicResource Text}'/>
-    <Setter Property='Background' Value='{DynamicResource Input}'/>
-    <Setter Property='BorderBrush' Value='{DynamicResource InputLine}'/>
-    <Setter Property='BorderThickness' Value='1'/>
-    <Setter Property='CaretBrush' Value='{DynamicResource Text}'/>
-    <Setter Property='SelectionBrush' Value='{DynamicResource Accent}'/>
-    <Setter Property='Padding' Value='3,2'/>
-    <Setter Property='SnapsToDevicePixels' Value='True'/>
-    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='TextBox'>
-        <Border x:Name='b' Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}' CornerRadius='2'>
-          <ScrollViewer x:Name='PART_ContentHost' Focusable='False' HorizontalScrollBarVisibility='Hidden' VerticalScrollBarVisibility='Hidden'/>
-        </Border>
-        <ControlTemplate.Triggers>
-          <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='0.55'/></Trigger>
-        </ControlTemplate.Triggers>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-
-  <ControlTemplate x:Key='CbToggle' TargetType='ToggleButton'>
-    <Border x:Name='b' Background='{DynamicResource Input}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}' CornerRadius='2'>
-      <Path HorizontalAlignment='Right' VerticalAlignment='Center' Margin='0,0,8,0' Data='M0,0 L4.5,5 L9,0 Z' Fill='{DynamicResource Accent}'/>
-    </Border>
-    <ControlTemplate.Triggers>
-      <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='b' Property='Background' Value='{DynamicResource Hover}'/></Trigger>
-    </ControlTemplate.Triggers>
-  </ControlTemplate>
-
-  <Style TargetType='ComboBox'>
-    <Setter Property='Foreground' Value='{DynamicResource Text}'/>
-    <Setter Property='Background' Value='{DynamicResource Input}'/>
-    <Setter Property='BorderBrush' Value='{DynamicResource InputLine}'/>
-    <Setter Property='BorderThickness' Value='1'/>
-    <Setter Property='Padding' Value='6,3,24,3'/>
-    <Setter Property='SnapsToDevicePixels' Value='True'/>
-    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
-    <Setter Property='ScrollViewer.CanContentScroll' Value='True'/>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='ComboBox'>
-        <Grid>
-          <ToggleButton x:Name='tg' Template='{StaticResource CbToggle}' Focusable='False' ClickMode='Press'
-                        BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}'
-                        IsChecked='{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}'/>
-          <ContentPresenter x:Name='cp' IsHitTestVisible='False' Margin='{TemplateBinding Padding}' VerticalAlignment='Center' HorizontalAlignment='Left'
-                            Content='{TemplateBinding SelectionBoxItem}' ContentTemplate='{TemplateBinding SelectionBoxItemTemplate}'
-                            ContentTemplateSelector='{TemplateBinding ItemTemplateSelector}' ContentStringFormat='{TemplateBinding SelectionBoxItemStringFormat}'/>
-          <TextBox x:Name='PART_EditableTextBox' Visibility='Hidden' Margin='1,1,22,1' BorderThickness='0' Background='Transparent' VerticalAlignment='Center'
-                   IsReadOnly='{Binding IsReadOnly, RelativeSource={RelativeSource TemplatedParent}}'/>
-          <Popup x:Name='PART_Popup' Placement='Bottom' AllowsTransparency='True' Focusable='False' PopupAnimation='Fade'
-                 IsOpen='{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent}}'>
-            <Border MinWidth='{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}' MaxHeight='{TemplateBinding MaxDropDownHeight}'
-                    Background='{DynamicResource Panel}' BorderBrush='{DynamicResource Line}' BorderThickness='1' Margin='0,1,0,0'>
-              <ScrollViewer SnapsToDevicePixels='True'>
-                <ItemsPresenter KeyboardNavigation.DirectionalNavigation='Contained'/>
-              </ScrollViewer>
-            </Border>
-          </Popup>
-        </Grid>
-        <ControlTemplate.Triggers>
-          <Trigger Property='IsEditable' Value='True'>
-            <Setter TargetName='PART_EditableTextBox' Property='Visibility' Value='Visible'/>
-            <Setter TargetName='cp' Property='Visibility' Value='Hidden'/>
-          </Trigger>
-          <Trigger Property='IsKeyboardFocusWithin' Value='True'><Setter TargetName='tg' Property='BorderBrush' Value='{DynamicResource Accent}'/></Trigger>
-          <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='0.5'/></Trigger>
-        </ControlTemplate.Triggers>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-
-  <Style TargetType='ComboBoxItem'>
-    <Setter Property='Foreground' Value='{DynamicResource Text}'/>
-    <Setter Property='Padding' Value='8,4'/>
-    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='ComboBoxItem'>
-        <Border x:Name='b' Background='Transparent' BorderThickness='3,0,0,0' BorderBrush='Transparent' Padding='{TemplateBinding Padding}'>
-          <ContentPresenter/>
-        </Border>
-        <ControlTemplate.Triggers>
-          <Trigger Property='IsHighlighted' Value='True'><Setter TargetName='b' Property='Background' Value='{DynamicResource Hover}'/></Trigger>
-          <Trigger Property='IsSelected' Value='True'>
-            <Setter TargetName='b' Property='Background' Value='{DynamicResource Sel}'/>
-            <Setter TargetName='b' Property='BorderBrush' Value='{DynamicResource Accent}'/>
-          </Trigger>
-        </ControlTemplate.Triggers>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-
-  <Style TargetType='TabControl'>
-    <Setter Property='Foreground' Value='{DynamicResource Text}'/>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='TabControl'>
-        <Grid>
-          <Grid.RowDefinitions><RowDefinition Height='Auto'/><RowDefinition Height='*'/></Grid.RowDefinitions>
-          <Border BorderBrush='{DynamicResource Line}' BorderThickness='0,0,0,1'>
-            <TabPanel x:Name='HeaderPanel' IsItemsHost='True' KeyboardNavigation.TabIndex='1' Margin='2,0,2,-1'/>
-          </Border>
-          <ContentPresenter Grid.Row='1' x:Name='PART_SelectedContentHost' ContentSource='SelectedContent' Margin='0,8,0,0'/>
-        </Grid>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-
-  <Style TargetType='TabItem'>
-    <Setter Property='Foreground' Value='{DynamicResource Text}'/>
-    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='TabItem'>
-        <Border x:Name='b' Background='Transparent' BorderBrush='Transparent' BorderThickness='0,0,0,2' Padding='{TemplateBinding Padding}' Margin='0,0,6,0'>
-          <ContentPresenter x:Name='h' ContentSource='Header' RecognizesAccessKey='True' HorizontalAlignment='Center'
-                            TextElement.FontFamily='{DynamicResource HeadFont}' TextElement.FontSize='13.5' TextElement.Foreground='{DynamicResource Muted}'/>
-        </Border>
-        <ControlTemplate.Triggers>
-          <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='h' Property='TextElement.Foreground' Value='{DynamicResource Text}'/></Trigger>
-          <Trigger Property='IsSelected' Value='True'>
-            <Setter TargetName='h' Property='TextElement.Foreground' Value='{DynamicResource Accent}'/>
-            <Setter TargetName='b' Property='BorderBrush' Value='{DynamicResource Accent}'/>
-            <Setter TargetName='b' Property='Background' Value='{DynamicResource Hover}'/>
-          </Trigger>
-        </ControlTemplate.Triggers>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-
-  <Style TargetType='CheckBox'>
-    <Setter Property='Foreground' Value='{DynamicResource Text}'/>
-    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='CheckBox'>
-        <StackPanel Orientation='Horizontal' Background='Transparent'>
-          <Border x:Name='box' Width='15' Height='15' Background='{DynamicResource Input}' BorderBrush='{DynamicResource InputLine}' BorderThickness='1' CornerRadius='2' VerticalAlignment='Center'>
-            <Path x:Name='chk' Visibility='Hidden' Data='M2,7 L6,11 L13,3' Stroke='{DynamicResource Accent}' StrokeThickness='2' Margin='-1,-1,0,0'/>
-          </Border>
-          <ContentPresenter Margin='6,0,0,0' VerticalAlignment='Center'/>
-        </StackPanel>
-        <ControlTemplate.Triggers>
-          <Trigger Property='IsChecked' Value='True'><Setter TargetName='chk' Property='Visibility' Value='Visible'/></Trigger>
-          <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='box' Property='BorderBrush' Value='{DynamicResource Accent}'/></Trigger>
-          <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='0.5'/></Trigger>
-        </ControlTemplate.Triggers>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-
-  <Style TargetType='ContextMenu'>
-    <Setter Property='Foreground' Value='{DynamicResource Text}'/>
-    <Setter Property='FontFamily' Value='{DynamicResource BodyFont}'/>
-    <Setter Property='FontSize' Value='14.5'/>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='ContextMenu'>
-        <Border Background='{DynamicResource Panel}' BorderBrush='{DynamicResource Line}' BorderThickness='1' Padding='2'>
-          <StackPanel IsItemsHost='True' KeyboardNavigation.DirectionalNavigation='Cycle'/>
-        </Border>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-
-  <Style TargetType='MenuItem'>
-    <Setter Property='Foreground' Value='{DynamicResource Text}'/>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='MenuItem'>
-        <Border x:Name='b' Background='Transparent' Padding='8,5,16,5'>
-          <Grid>
-            <Grid.ColumnDefinitions><ColumnDefinition Width='20'/><ColumnDefinition Width='*'/></Grid.ColumnDefinitions>
-            <TextBlock x:Name='chk' Text='&#x2713;' Foreground='{DynamicResource Accent}' Visibility='Hidden' VerticalAlignment='Center'/>
-            <ContentPresenter Grid.Column='1' ContentSource='Header' RecognizesAccessKey='True' VerticalAlignment='Center'/>
-          </Grid>
-        </Border>
-        <ControlTemplate.Triggers>
-          <Trigger Property='IsHighlighted' Value='True'><Setter TargetName='b' Property='Background' Value='{DynamicResource Hover}'/></Trigger>
-          <Trigger Property='IsChecked' Value='True'><Setter TargetName='chk' Property='Visibility' Value='Visible'/></Trigger>
-          <Trigger Property='IsEnabled' Value='False'><Setter Property='Foreground' Value='{DynamicResource Muted}'/></Trigger>
-        </ControlTemplate.Triggers>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-
-  <Style x:Key='SbPage' TargetType='RepeatButton'>
-    <Setter Property='Focusable' Value='False'/>
-    <Setter Property='IsTabStop' Value='False'/>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='RepeatButton'><Border Background='Transparent'/></ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-  <Style x:Key='SbThumb' TargetType='Thumb'>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='Thumb'>
-        <Border x:Name='t' Background='{DynamicResource Scroll}' CornerRadius='4' Margin='3'/>
-        <ControlTemplate.Triggers>
-          <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='t' Property='Background' Value='{DynamicResource Accent}'/></Trigger>
-          <Trigger Property='IsDragging' Value='True'><Setter TargetName='t' Property='Background' Value='{DynamicResource Accent}'/></Trigger>
-        </ControlTemplate.Triggers>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-  <Style TargetType='ScrollBar'>
-    <Setter Property='Width' Value='13'/>
-    <Setter Property='MinWidth' Value='13'/>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='ScrollBar'>
-        <Border Background='Transparent'>
-          <Track x:Name='PART_Track' IsDirectionReversed='True'>
-            <Track.DecreaseRepeatButton><RepeatButton Style='{StaticResource SbPage}' Command='ScrollBar.PageUpCommand'/></Track.DecreaseRepeatButton>
-            <Track.Thumb><Thumb Style='{StaticResource SbThumb}'/></Track.Thumb>
-            <Track.IncreaseRepeatButton><RepeatButton Style='{StaticResource SbPage}' Command='ScrollBar.PageDownCommand'/></Track.IncreaseRepeatButton>
-          </Track>
-        </Border>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-    <Style.Triggers>
-      <Trigger Property='Orientation' Value='Horizontal'>
-        <Setter Property='Width' Value='Auto'/>
-        <Setter Property='MinWidth' Value='0'/>
-        <Setter Property='Height' Value='13'/>
-        <Setter Property='MinHeight' Value='13'/>
-        <Setter Property='Template'><Setter.Value>
-          <ControlTemplate TargetType='ScrollBar'>
-            <Border Background='Transparent'>
-              <Track x:Name='PART_Track' IsDirectionReversed='False'>
-                <Track.DecreaseRepeatButton><RepeatButton Style='{StaticResource SbPage}' Command='ScrollBar.PageLeftCommand'/></Track.DecreaseRepeatButton>
-                <Track.Thumb><Thumb Style='{StaticResource SbThumb}'/></Track.Thumb>
-                <Track.IncreaseRepeatButton><RepeatButton Style='{StaticResource SbPage}' Command='ScrollBar.PageRightCommand'/></Track.IncreaseRepeatButton>
-              </Track>
-            </Border>
-          </ControlTemplate>
-        </Setter.Value></Setter>
-      </Trigger>
-    </Style.Triggers>
-  </Style>
-
-  <Style x:Key='SlThumb' TargetType='Thumb'>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='Thumb'>
-        <Ellipse x:Name='e' Width='15' Height='15' Fill='{DynamicResource Accent}' Stroke='{DynamicResource Bg}' StrokeThickness='2'/>
-        <ControlTemplate.Triggers>
-          <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='e' Property='Stroke' Value='{DynamicResource Text}'/></Trigger>
-        </ControlTemplate.Triggers>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-  <Style TargetType='Slider'>
-    <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
-    <Setter Property='Template'><Setter.Value>
-      <ControlTemplate TargetType='Slider'>
-        <Grid MinHeight='26'>
-          <Grid.RowDefinitions><RowDefinition Height='Auto'/><RowDefinition Height='Auto'/></Grid.RowDefinitions>
-          <Border Height='4' CornerRadius='2' Background='{DynamicResource InputLine}' VerticalAlignment='Center' Margin='7,0'/>
-          <Track x:Name='PART_Track'>
-            <Track.DecreaseRepeatButton><RepeatButton Style='{StaticResource SbPage}' Command='Slider.DecreaseLarge'/></Track.DecreaseRepeatButton>
-            <Track.Thumb><Thumb Style='{StaticResource SlThumb}'/></Track.Thumb>
-            <Track.IncreaseRepeatButton><RepeatButton Style='{StaticResource SbPage}' Command='Slider.IncreaseLarge'/></Track.IncreaseRepeatButton>
-          </Track>
-          <TickBar Grid.Row='1' x:Name='ticks' Height='4' Margin='7,2,7,0' Fill='{DynamicResource Line}' Placement='Bottom' Visibility='Collapsed'/>
-        </Grid>
-        <ControlTemplate.Triggers>
-          <Trigger Property='TickPlacement' Value='BottomRight'><Setter TargetName='ticks' Property='Visibility' Value='Visible'/></Trigger>
-        </ControlTemplate.Triggers>
-      </ControlTemplate>
-    </Setter.Value></Setter>
-  </Style>
-
-  <Style TargetType='Expander'>
-    <Setter Property='Foreground' Value='{DynamicResource Text}'/>
-  </Style>
-</ResourceDictionary>";
     }
 }

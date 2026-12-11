@@ -1,9 +1,10 @@
-# Switches the theme from the Theme menu and the Light/Dark toggle (on a copy of the test settings), takes a screenshot of each theme
+﻿# Switches the theme from the Theme menu and the Light/Dark toggle (on a copy of the test settings), takes a screenshot of each theme
 # and checks that the choice is saved and restored at the next start.
 # Usage: ui-theme-test.ps1 -Out <folder for the screenshots>
 param([Parameter(Mandatory = $true)][string]$Out)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
+Add-Type -Namespace '' -Name Fg -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);'
 $app = Split-Path $PSScriptRoot -Parent
 $A = [System.Windows.Automation.AutomationElement]; $CT = [System.Windows.Automation.ControlType]; $TS = [System.Windows.Automation.TreeScope]
 function Find($root, $name, $type) {
@@ -28,7 +29,7 @@ $src = Get-Content (Join-Path $app 'testdata\settings.json') -Raw | ConvertFrom-
 $src.PSObject.Properties.Remove('theme')
 if (-not [IO.Path]::IsPathRooted($src.wowRoot)) { $src.wowRoot = Join-Path (Join-Path $app 'testdata') $src.wowRoot }
 [IO.File]::WriteAllText($set, ($src | ConvertTo-Json -Depth 5))
-$exe = Join-Path $app 'build\TRP3 Editor.exe'
+$exe = Join-Path $app 'build\win-x64\TRP3 Editor.exe'
 function Start-App { $p = Start-Process -FilePath $exe -ArgumentList @('--settings', ('"' + $set + '"')) -PassThru; Start-Sleep -Seconds 3; return $p }
 
 $p = Start-App
@@ -37,6 +38,7 @@ try {
     $win.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState('Normal')
     Write-Host ('Default theme saved before any choice: ' + [string](Settings-Theme $set))
     function Pick($name) {
+        [Fg]::SetForegroundWindow([IntPtr]$win.Current.NativeWindowHandle) | Out-Null; Start-Sleep -Milliseconds 300   # an Avalonia menu closes at once if its window is not the active one
         (Find $win ('Theme ' + [char]0x25BE) $CT::Button).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
         Start-Sleep -Milliseconds 700
         if ($name -eq 'Death Knight') { Shot $win (Join-Path $Out 'menu-open.png') }

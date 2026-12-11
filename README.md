@@ -12,8 +12,8 @@
 
 <p align="center">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-gold">
-  <img alt="Windows 10 | 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-blue">
-  <img alt=".NET Framework 4.8" src="https://img.shields.io/badge/.NET%20Framework-4.8-blueviolet">
+  <img alt="Windows | macOS | Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue">
+  <img alt=".NET 10 and Avalonia" src="https://img.shields.io/badge/.NET%2010-Avalonia-blueviolet">
   <img alt="Total RP 3" src="https://img.shields.io/badge/Total%20RP%203-profiles-orange">
   <img alt="No installation" src="https://img.shields.io/badge/installation-none-success">
   <img alt="Vibecoded" src="https://img.shields.io/badge/vibecoded-claude-orange?logo=claude&logoColor=orange">
@@ -23,7 +23,7 @@
 
 Write your character, not a wall of text in a tiny window.
 
-**TRP3 Editor** is a small, portable Windows app for the roleplay profiles of [Total RP 3](https://www.curseforge.com/wow/addons/total-rp-3). It opens the file where the add-on keeps your profiles and gives you a full-size editor for them, with a live preview of how the text will look in game. When you log back in, your profiles are there, and nothing else in the file has changed.
+**TRP3 Editor** is a small, portable app for Windows, macOS and Linux for the roleplay profiles of [Total RP 3](https://www.curseforge.com/wow/addons/total-rp-3). It opens the file where the add-on keeps your profiles and gives you a full-size editor for them, with a live preview of how the text will look in game. When you log back in, your profiles are there, and nothing else in the file has changed.
 
 ## Why you'll like it
 
@@ -31,7 +31,7 @@ Write your character, not a wall of text in a tiny window.
 - **Every profile in one place.** Character and companion profiles, for every game version and account you have installed.
 - **Safe by design.** It won't save while the game is running, makes a backup before every save and checks the result before writing it.
 - **Shares like the add-on does.** Import and export use Total RP 3's own format, so a profile can go straight into the game.
-- **Portable.** One `.exe`, nothing to install, runs from any folder or a USB stick.
+- **Portable.** One file, nothing to install (not even .NET): runs from any folder or a USB stick.
 - **Private.** Your profiles never leave your computer.
 
 ## Features
@@ -80,11 +80,31 @@ Parchment, Leather and gold, Arcane, and one theme for each World of Warcraft cl
 
 ## Installation
 
-1. Download **`TRP3-Editor-1.0.zip`** from [GitHub Releases](../../releases/latest).
-2. Unzip it anywhere: your desktop, a games folder, a USB stick.
-3. Run **`TRP3 Editor.exe`**.
+Download the file for your system from [GitHub Releases](../../releases/latest).
+
+### Windows
+
+1. Download **`TRP3-Editor-<version>-windows-x64.zip`** and unzip it anywhere: your desktop, a games folder, a USB stick.
+2. Run **`TRP3 Editor.exe`**.
 
 > The exe is not signed, so on first start Windows may show *"Windows protected your PC"*. Click **More info**, then **Run anyway**.
+
+### macOS
+
+1. Download **`TRP3-Editor-<version>-macos-apple-silicon.zip`** (M1 and later) or **`…-macos-intel.zip`**, and unzip it.
+2. Move **TRP3 Editor** to your Applications folder.
+3. The app is not notarized by Apple, so the first time **right-click it → Open**, then **Open** again. If macOS only offers *Move to Bin*, open **System Settings → Privacy & Security** and click **Open Anyway**, or run once in Terminal:
+
+   ```sh
+   xattr -dr com.apple.quarantine "/Applications/TRP3 Editor.app"
+   ```
+
+### Linux
+
+1. Download **`TRP3-Editor-<version>-linux-x64.tar.gz`** and extract it: `tar -xzf TRP3-Editor-*-linux-x64.tar.gz`
+2. Run **`TRP3 Editor/trp3-editor`**.
+
+WoW on Linux runs through Wine, Lutris, Bottles or Steam. The editor looks for the game in the usual places (`~/Games/battlenet`, `~/.wine`, Bottles, Steam's `compatdata`); if it doesn't find it, choose the **World of Warcraft** folder inside the Wine prefix in **Settings** (for example `~/Games/battlenet/drive_c/Program Files (x86)/World of Warcraft`).
 
 ## Quick start
 
@@ -116,7 +136,9 @@ To undo a save, close WoW and rename the backup copy to `totalRP3.lua`.
 | TBC Classic Anniversary | `_anniversary_` | Should work: same file format |
 | Mists of Pandaria Classic | `_classic_` | Should work: same file format |
 
-Requires Windows 10 or 11. It uses .NET Framework 4.8, which is already part of Windows.
+Runs on Windows 10 and 11 (x64), macOS 12 or later (Apple Silicon and Intel) and 64-bit Linux with X11 or XWayland. Nothing else to install: .NET is included in the download.
+
+Settings and the icon cache are kept in a `TRP3 Editor data` folder next to the program when that folder is writable; otherwise in `%APPDATA%\TRP3 Editor` (Windows), `~/Library/Application Support/TRP3 Editor` (macOS) or `~/.config/trp3-editor` (Linux). **Settings → Open the app data folder** shows where.
 
 ## FAQ
 
@@ -151,12 +173,15 @@ When reporting a bug, please include your game version (Retail / Forever / …),
 
 ### Building from source
 
-You don't need an SDK. `build.ps1` uses the C# compiler that ships with Windows (.NET Framework 4.8).
+You need the [.NET 10 SDK](https://dotnet.microsoft.com/download) on Windows, macOS or Linux.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1          # build\TRP3 Editor.exe
-powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Test    # also build\SelfTest.exe
+```sh
+dotnet run --project src                                   # build and start
+dotnet publish src -c Release -r win-x64 -o build/win-x64  # one self-contained file (also linux-x64, osx-arm64, osx-x64)
+dotnet build tests/SelfTest.csproj -c Release              # the core self-test
 ```
+
+On Windows, `build.ps1` does the publish and names the file `TRP3 Editor.exe`: `pwsh -File build.ps1 [-Rid win-x64] [-Test]`. Every tag `v*` pushed to GitHub builds all four downloads and publishes a release (`.github/workflows/release.yml`).
 
 <details>
 <summary><b>Project layout</b></summary>
@@ -169,12 +194,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Test    # also bu
 | `src/Checks.cs` | TRP3 helpers and the profile checks |
 | `src/Support.cs` | Settings, icon cache, TRP3 markup preview, UI helpers |
 | `src/Theme.cs` | Themes (light and dark), fonts, control styles |
-| `src/App.cs` | The window |
+| `src/ColorPickerStyles.axaml` | The colour picker's styles |
+| `src/App.cs` | The program and the main window ([Avalonia](https://avaloniaui.net/)) |
 | `fonts/` | Cinzel and EB Garamond (SIL OFL 1.1), embedded at build time |
-| `tests/SelfTest.cs` | Core self-test: `SelfTest.exe <copy of totalRP3.lua> <work dir> - [icon list] [flavor folder]` |
+| `assets/` | The logo (`logo.svg`, the source of `icon.png` and `app.ico`) and `banner.html`, the source of `docs/banner.png` |
+| `tests/SelfTest.cs` | Core self-test: `dotnet tests/bin/Release/net10.0/SelfTest.dll <copy of totalRP3.lua> <work dir> - [icon list] [flavor folder]` |
 | `tests/verify.py` | Independent check of a saved file, with its own Lua parser: `py -I verify.py <original> <saved> [expected.json]` |
 | `tests/verify_export.py` | Independent check that every exported block decodes to the matching profile |
-| `tests/ui-*.ps1` | End-to-end GUI tests (save, profiles, companions, characters, import/export, themes, templates); they always run on copies under `testdata/` |
+| `tests/ui-*.ps1` | End-to-end GUI tests for Windows (UI Automation): save, profiles, companions, characters, import/export, themes, templates; they always run on copies under `testdata/` |
 
 </details>
 
@@ -183,6 +210,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Test    # also bu
 Made for the people who write their characters as carefully as they play them.
 
 - [Total RP 3](https://github.com/Total-RP/Total-RP-3), the add-on this editor is made for.
+- Built with [Avalonia](https://avaloniaui.net/) and .NET.
 - Fonts: [Cinzel](https://fonts.google.com/specimen/Cinzel) and [EB Garamond](https://fonts.google.com/specimen/EB+Garamond), under the SIL Open Font License 1.1.
 - Icon previews: Wowhead (`wow.zamimg.com`).
 
