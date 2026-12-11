@@ -32,6 +32,7 @@ namespace Trp3Editor
         public double Width = 1280, Height = 860;
         public string Theme = Trp3Editor.Theme.DefaultKey;
         public string ThemeMode = "";   // "light", "dark" or "" (the theme's usual one)
+        public bool CheckUpdates = true;   // ask GitHub for a newer release at start
 
         public static string BaseDir;   // where settings.json and the icon cache live
         public static string FilePath;
@@ -92,6 +93,7 @@ namespace Trp3Editor
                 s.Height = Num("height") ?? s.Height;
                 s.Theme = Str("theme") ?? s.Theme;
                 s.ThemeMode = Str("themeMode") ?? s.ThemeMode;
+                if (d.TryGetProperty("checkUpdates", out var cu) && (cu.ValueKind == JsonValueKind.True || cu.ValueKind == JsonValueKind.False)) s.CheckUpdates = cu.GetBoolean();
                 if (d.TryGetProperty("lastProfile", out var lp) && lp.ValueKind == JsonValueKind.Object)
                     foreach (var kv in lp.EnumerateObject()) s.LastProfile[kv.Name] = kv.Value.ValueKind == JsonValueKind.String ? kv.Value.GetString() : kv.Value.ToString();
             }
@@ -113,11 +115,50 @@ namespace Trp3Editor
                     foreach (var kv in LastProfile) w.WriteString(kv.Key, kv.Value);
                     w.WriteEndObject();
                     w.WriteString("theme", Theme ?? ""); w.WriteString("themeMode", ThemeMode ?? "");
+                    w.WriteBoolean("checkUpdates", CheckUpdates);
                     w.WriteEndObject();
                 }
                 File.WriteAllBytes(FilePath, ms.ToArray());
             }
             catch { }
+        }
+    }
+
+    // ====================================================================== version and updates (GitHub releases)
+    public static class Updates
+    {
+        public const string Repo = "WickedHanschen/trp3-editor";
+        public static readonly string ReleasesUrl = "https://github.com/" + Repo + "/releases";
+        public static readonly Version Current = Trim(typeof(Updates).Assembly.GetName().Version ?? new Version(0, 0, 0));
+        public static string CurrentText => Current.ToString(3);
+
+        static Version Trim(Version v) => new Version(v.Major, Math.Max(v.Minor, 0), Math.Max(v.Build, 0));
+        static readonly HttpClient http = MakeClient();
+        static HttpClient MakeClient()
+        {
+            var c = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            c.DefaultRequestHeaders.UserAgent.ParseAdd("TRP3-Editor/" + CurrentText);
+            c.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+            return c;
+        }
+
+        public sealed class Release { public Version Version; public string Tag, Url; public bool Newer; }
+
+        /// <summary>The latest published release, or null when GitHub cannot be reached. Sends nothing but the request itself.</summary>
+        public static async Task<Release> Latest()
+        {
+            try
+            {
+                var json = await http.GetStringAsync("https://api.github.com/repos/" + Repo + "/releases/latest");
+                using var doc = JsonDocument.Parse(json);
+                var d = doc.RootElement;
+                var tag = d.TryGetProperty("tag_name", out var t) ? t.GetString() ?? "" : "";
+                var url = d.TryGetProperty("html_url", out var u) ? u.GetString() : null;
+                if (!Version.TryParse(tag.TrimStart('v', 'V'), out var v)) return null;
+                v = Trim(v);
+                return new Release { Version = v, Tag = tag, Url = url != null && url.StartsWith("https://github.com/") ? url : ReleasesUrl + "/latest", Newer = v > Current };
+            }
+            catch { return null; }
         }
     }
 
