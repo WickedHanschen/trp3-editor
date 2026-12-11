@@ -106,6 +106,10 @@ Download the file for your system from [GitHub Releases](../../releases/latest).
 
 WoW on Linux runs through Wine, Lutris, Bottles or Steam. The editor looks for the game in the usual places (`~/Games/battlenet`, `~/.wine`, Bottles, Steam's `compatdata`); if it doesn't find it, choose the **World of Warcraft** folder inside the Wine prefix in **Settings** (for example `~/Games/battlenet/drive_c/Program Files (x86)/World of Warcraft`).
 
+### Updating
+
+The version you have is shown next to the title. At start the editor asks GitHub whether there is a newer release (nothing else is sent); if there is, a notice offers the download. Download it, close the editor and replace the old file or app: your settings stay. You can turn the check off, or check by hand, in **Settings**.
+
 ## Quick start
 
 1. Open the app. It finds your World of Warcraft folder by itself; if it doesn't, pick it in **Settings**.
@@ -169,7 +173,7 @@ Ideas, not promises. Open an issue if one of them matters to you:
 
 Bug reports and ideas are welcome via [Issues](../../issues/new/choose). Pull requests too.
 
-When reporting a bug, please include your game version (Retail / Forever / …), the editor version, and the text of any error message. Please don't attach your `totalRP3.lua` publicly: it contains your profiles and private notes.
+When reporting a bug, please include your game version (Retail / Forever / …), the editor version (next to the title), and the text of any error message. Unexpected errors are also written, with their details, to `error.log` in the app data folder (**Settings → Open the app data folder**). Please don't attach your `totalRP3.lua` publicly: it contains your profiles and private notes.
 
 ### Building from source
 

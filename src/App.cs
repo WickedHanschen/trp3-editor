@@ -111,6 +111,8 @@ namespace Trp3Editor
         string LastKey { get { return inst == null ? "" : inst.Key + (comp ? "|comp" : ""); } }
 
         ComboBox cbInstall, cbProfile;
+        Button btnVersion;
+        Updates.Release newRelease;
         TextBlock wowText, dirtyText;
         Button btnSave, btnUndo;
         Border banner; TextBlock bannerText; StackPanel bannerButtons;
@@ -185,7 +187,12 @@ namespace Trp3Editor
             tg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             tg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var left = new StackPanel { Orientation = Orientation.Horizontal };
-            left.Children.Add(new TextBlock { Text = "TRP3 Editor", FontFamily = Trp3Editor.Theme.Head, FontSize = 20, Foreground = Ui.Accent, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) });
+            left.Children.Add(new TextBlock { Text = "TRP3 Editor", FontFamily = Trp3Editor.Theme.Head, FontSize = 20, Foreground = Ui.Accent, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) });
+            // the version; it turns into "update available" when GitHub has a newer release
+            btnVersion = Ui.Link("v" + Updates.CurrentText, () => Ui.OpenUrl(this, newRelease?.Url ?? Updates.ReleasesUrl));
+            btnVersion.FontSize = 12; btnVersion.Foreground = Ui.Muted; btnVersion.VerticalAlignment = VerticalAlignment.Center; btnVersion.Margin = new Thickness(0, 4, 10, 0);
+            btnVersion.Tip("TRP3 Editor " + Updates.CurrentText + ". Opens the releases page on GitHub.").Name("Version");
+            left.Children.Add(btnVersion);
             cbInstall = new ComboBox { Width = 190, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center }.Tip("Game version and account").Name("Game version and account");
             // both lists are rebuilt when the window is redrawn: do that once the list has finished its own selection,
             // never inside its SelectionChanged (Avalonia then fails with "Index was out of range")
@@ -308,6 +315,7 @@ namespace Trp3Editor
                 if (g != null) { S.WowRoot = g; S.Save(); }
             }
             if (Program.ShotTab >= 0) { suppress = true; tabs.SelectedIndex = Program.ShotTab; suppress = false; }
+            if (S.CheckUpdates && (Program.ShotFile == null || Environment.GetEnvironmentVariable("TRP3_SHOT_UPDATES") == "1")) CheckForUpdate(false);
             RefreshInstalls();
             if (installs.Count == 0)
             {
@@ -2366,6 +2374,18 @@ namespace Trp3Editor
             open.HorizontalAlignment = HorizontalAlignment.Left; open.Margin = new Thickness(0, 4, 0, 0);
             sp.Children.Add(open);
 
+            sp.Children.Add(new Border { Height = 14 });
+            sp.Children.Add(Ui.T("Updates", 0, true));
+            var auto = new CheckBox { Content = "Check for a new version at start (asks github.com, sends nothing else)", IsChecked = S.CheckUpdates, Margin = new Thickness(0, 4, 0, 0) }.Name("Check for updates at start");
+            sp.Children.Add(auto);
+            var answer = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
+            var checkNow = Ui.Btn("Check now", () => CheckForUpdate(true, answer), true);
+            var rel = Ui.Link("Releases page", () => Ui.OpenUrl(w, newRelease?.Url ?? Updates.ReleasesUrl));
+            rel.VerticalAlignment = VerticalAlignment.Center;
+            var ur = Ui.Row(new TextBlock { Text = "This is version " + Updates.CurrentText + ".", FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) }, checkNow, rel, answer);
+            ur.Margin = new Thickness(0, 6, 0, 0);
+            sp.Children.Add(ur);
+
             bool ok = false;
             var bOk = Ui.Primary(Ui.Btn("OK", () => { ok = true; w.Close(); })); bOk.IsDefault = true;
             var bNo = Ui.Btn("Cancel", () => w.Close()); bNo.IsCancel = true;
@@ -2374,6 +2394,7 @@ namespace Trp3Editor
             w.Content = sp;
             await Ui.Show(w, this);
             if (!ok) return;
+            if (S.CheckUpdates != (auto.IsChecked == true)) { S.CheckUpdates = auto.IsChecked == true; S.Save(); }
             var newRoot = Wow.NormalizeRoot((root.Text ?? "").Trim());
             if (string.Equals(newRoot, S.WowRoot, OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase) && inst != null) return;
             if (AnyDirty() && !await Ui.Confirm(this, "Your unsaved changes will be lost. Continue?")) return;
@@ -2386,6 +2407,33 @@ namespace Trp3Editor
                 ShowBanner("No Total RP 3 profiles found in " + S.WowRoot + ".", true, ("Settings", OpenSettings));
                 RenderAll();
             }
+        }
+
+        // ================================================================== updates
+        /// <summary>Asks GitHub for the latest release. At start it is silent unless there is a newer one; from Settings it always answers.</summary>
+        async void CheckForUpdate(bool manual, TextBlock answer = null)
+        {
+            if (answer != null) { answer.Text = "Checking…"; answer.Foreground = Ui.Muted; }
+            var r = await Updates.Latest();
+            if (r == null)
+            {
+                if (answer != null) { answer.Text = "Cannot reach GitHub. Check your connection, or look at the releases page."; answer.Foreground = Ui.Err; }
+                return;
+            }
+            if (!r.Newer)
+            {
+                if (answer != null) { answer.Text = "No newer version: you have the latest (" + Updates.CurrentText + ")."; answer.Foreground = Ui.Ok; }
+                return;
+            }
+            newRelease = r;
+            var v = r.Version.ToString(3);
+            btnVersion.Content = "v" + Updates.CurrentText + " → " + v;
+            btnVersion.Foreground = Ui.Ok;
+            btnVersion.Tip("TRP3 Editor " + v + " is available (you have " + Updates.CurrentText + "). Opens its download page.");
+            if (answer != null) { answer.Text = "TRP3 Editor " + v + " is available (you have " + Updates.CurrentText + ")."; answer.Foreground = Ui.Ok; }
+            if (!manual && !banner.IsVisible)
+                ShowBanner("TRP3 Editor " + v + " is available (you have " + Updates.CurrentText + "). Download it, close this one and replace the file: your settings stay.", false,
+                    ("Download", () => Ui.OpenUrl(this, r.Url)), ("Not now", HideBanner));
         }
 
         async void OnClosing(object sender, WindowClosingEventArgs e)
