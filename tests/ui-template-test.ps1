@@ -10,7 +10,7 @@ function Find($root, $name, $type) {
     }
     throw "Not found: $name"
 }
-$p = Start-Process -FilePath (Join-Path $app 'build\TRP3 Editor.exe') -ArgumentList @('--settings', ('"' + (Join-Path $app 'testdata\settings.json') + '"')) -PassThru
+$p = Start-Process -FilePath (Join-Path $app 'build\win-x64\TRP3 Editor.exe') -ArgumentList @('--settings', ('"' + (Join-Path $app 'testdata\settings.json') + '"')) -PassThru
 try {
     Start-Sleep -Seconds 3
     $win = $A::RootElement.FindFirst($TS::Children, (New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, $p.Id)))

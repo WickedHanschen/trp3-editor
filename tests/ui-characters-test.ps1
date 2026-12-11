@@ -40,7 +40,7 @@ function InvokeModal($e) {
     $ps = [powershell]::Create(); [void]$ps.AddScript({ param($i) $i.Invoke() }).AddArgument($inv); [void]$ps.BeginInvoke()
 }
 
-$p = Start-Process -FilePath (Join-Path $app 'build\TRP3 Editor.exe') -ArgumentList @('--settings', ('"' + (Join-Path $app 'testdata\settings.json') + '"')) -PassThru
+$p = Start-Process -FilePath (Join-Path $app 'build\win-x64\TRP3 Editor.exe') -ArgumentList @('--settings', ('"' + (Join-Path $app 'testdata\settings.json') + '"')) -PassThru
 try {
     $end = (Get-Date).AddSeconds(20)
     while ($p.MainWindowHandle -eq 0 -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 300; $p.Refresh() }

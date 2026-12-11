@@ -616,12 +616,11 @@ namespace Trp3Editor
         public static string NewId(IEnumerable<Profile> existing)
         {
             const string al = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-            var rng = new System.Security.Cryptography.RNGCryptoServiceProvider();
             var ids = new HashSet<string>(existing.Select(p => p.Id));
             while (true)
             {
                 var id = DateTime.Now.ToString("MMddHHmmss");
-                var b = new byte[5]; rng.GetBytes(b);
+                var b = new byte[5]; System.Security.Cryptography.RandomNumberGenerator.Fill(b);
                 foreach (var x in b) id += al[x % al.Length];
                 if (ReNewId.IsMatch(id) && !ids.Contains(id)) return id;
             }
@@ -644,6 +643,33 @@ namespace Trp3Editor
         public override string ToString() { return FlavorName + "  ·  " + Account; }
     }
 
+    /// <summary>Paths that do not depend on upper or lower case: WoW under Wine on Linux runs on a case-sensitive file system.</summary>
+    public static class Fs
+    {
+        /// <summary>The child folder (or file) of dir with this name, in any case, or null.</summary>
+        public static string Child(string dir, string name, bool isDir)
+        {
+            if (string.IsNullOrEmpty(dir)) return null;
+            var p = Path.Combine(dir, name);
+            if (isDir ? Directory.Exists(p) : File.Exists(p)) return p;
+            try
+            {
+                foreach (var e in isDir ? Directory.EnumerateDirectories(dir) : Directory.EnumerateFiles(dir))
+                    if (string.Equals(Path.GetFileName(e), name, StringComparison.OrdinalIgnoreCase)) return e;
+            }
+            catch { }
+            return null;
+        }
+
+        /// <summary>dir/parts[0]/parts[1]/…, in any case; the last part is a file when lastIsFile. Null if missing.</summary>
+        public static string Find(string dir, bool lastIsFile, params string[] parts)
+        {
+            var cur = dir;
+            for (int i = 0; i < parts.Length && cur != null; i++) cur = Child(cur, parts[i], !(lastIsFile && i == parts.Length - 1));
+            return cur;
+        }
+    }
+
     public static class Wow
     {
         static readonly Regex ReFlavor = new Regex("^_[a-z0-9_]+_$", RegexOptions.IgnoreCase);
@@ -660,22 +686,67 @@ namespace Trp3Editor
             return d.FullName;
         }
 
-        public static string GuessRoot()
+        /// <summary>The usual places of a WoW installation on this system, most likely first.</summary>
+        public static List<string> Candidates()
         {
-            try
+            var l = new List<string>();
+            if (OperatingSystem.IsWindows())
             {
-                foreach (var k in new[] { @"SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft", @"SOFTWARE\Blizzard Entertainment\World of Warcraft" })
+                try
                 {
-                    using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(k))
+                    foreach (var k in new[] { @"SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft", @"SOFTWARE\Blizzard Entertainment\World of Warcraft" })
                     {
-                        var p = key == null ? null : key.GetValue("InstallPath") as string;
-                        if (!string.IsNullOrEmpty(p) && Directory.Exists(p)) return NormalizeRoot(p.TrimEnd('\\'));
+                        using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(k))
+                        {
+                            var p = key == null ? null : key.GetValue("InstallPath") as string;
+                            if (!string.IsNullOrEmpty(p)) l.Add(p.TrimEnd('\\'));
+                        }
                     }
                 }
+                catch { }
+                l.AddRange(new[] { @"C:\Program Files (x86)\World of Warcraft", @"C:\Program Files\World of Warcraft", @"D:\World of Warcraft", @"D:\Games\World of Warcraft" });
+                return l;
             }
-            catch { }
-            foreach (var p in new[] { @"C:\Program Files (x86)\World of Warcraft", @"C:\Program Files\World of Warcraft", @"D:\World of Warcraft" })
-                if (Directory.Exists(p)) return p;
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (OperatingSystem.IsMacOS())
+            {
+                l.Add("/Applications/World of Warcraft");
+                l.Add(Path.Combine(home, "Applications", "World of Warcraft"));
+                return l;
+            }
+            // Linux: WoW runs in a Wine prefix (Lutris, Bottles, Steam/Proton, plain Wine)
+            var prefixes = new List<string> {
+                Path.Combine(home, "Games", "battlenet"), Path.Combine(home, "Games", "battle-net"), Path.Combine(home, "Games", "world-of-warcraft"),
+                Path.Combine(home, "Games", "World of Warcraft"), Path.Combine(home, ".wine"),
+            };
+            foreach (var bottles in new[] {
+                Path.Combine(home, ".local", "share", "bottles", "bottles"),
+                Path.Combine(home, ".var", "app", "com.usebottles.bottles", "data", "bottles", "bottles"),
+                Path.Combine(home, ".steam", "steam", "steamapps", "compatdata"),
+                Path.Combine(home, ".local", "share", "Steam", "steamapps", "compatdata") })
+            {
+                try
+                {
+                    if (!Directory.Exists(bottles)) continue;
+                    foreach (var d in Directory.GetDirectories(bottles)) { prefixes.Add(d); prefixes.Add(Path.Combine(d, "pfx")); }
+                }
+                catch { }
+            }
+            foreach (var px in prefixes)
+            {
+                l.Add(Path.Combine(px, "drive_c", "Program Files (x86)", "World of Warcraft"));
+                l.Add(Path.Combine(px, "drive_c", "Program Files", "World of Warcraft"));
+            }
+            return l;
+        }
+
+        public static string GuessRoot()
+        {
+            foreach (var p in Candidates())
+            {
+                try { if (Directory.Exists(p) && Discover(NormalizeRoot(p)).Count > 0) return NormalizeRoot(p); } catch { }
+            }
+            foreach (var p in Candidates()) if (Directory.Exists(p)) return NormalizeRoot(p);
             return null;
         }
 
@@ -687,14 +758,14 @@ namespace Trp3Editor
             {
                 var flavor = Path.GetFileName(fd);
                 if (!ReFlavor.IsMatch(flavor)) continue;
-                var acc = Path.Combine(fd, "WTF", "Account");
-                if (!Directory.Exists(acc)) continue;
+                var acc = Fs.Find(fd, false, "WTF", "Account");
+                if (acc == null) continue;
                 foreach (var ad in Directory.GetDirectories(acc).OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
                 {
                     var an = Path.GetFileName(ad);
                     if (an.Equals("SavedVariables", StringComparison.OrdinalIgnoreCase)) continue;
-                    var sv = Path.Combine(ad, "SavedVariables", "totalRP3.lua");
-                    if (!File.Exists(sv)) continue;
+                    var sv = Fs.Find(ad, true, "SavedVariables", "totalRP3.lua");
+                    if (sv == null) continue;
                     list.Add(new Install { Root = root, Flavor = flavor, FlavorDir = fd, Account = an, SvFile = sv, IconFile = FindIconFile(root, flavor) });
                 }
             }
@@ -712,18 +783,19 @@ namespace Trp3Editor
             return "Standard";
         }
 
+        public static readonly string[] AddonDir = { "Interface", "AddOns", "totalRP3" };
+
         public static string FindIconFile(string root, string flavor)
         {
-            var name = "LibRPMediaData_" + IconSetFor(flavor) + ".lua";
-            var rel = Path.Combine("Interface", "AddOns", "totalRP3", "Libs", "LibRPMedia", name);
-            var own = Path.Combine(root, flavor, rel);
-            if (File.Exists(own)) return own;
+            var parts = AddonDir.Concat(new[] { "Libs", "LibRPMedia", "LibRPMediaData_" + IconSetFor(flavor) + ".lua" }).ToArray();
+            var own = Fs.Find(Path.Combine(root, flavor), true, parts);
+            if (own != null) return own;
             try
             {
                 foreach (var fd in Directory.GetDirectories(root))
                 {
-                    var p = Path.Combine(fd, rel);
-                    if (File.Exists(p)) return p;
+                    var p = Fs.Find(fd, true, parts);
+                    if (p != null) return p;
                 }
             }
             catch { }
@@ -735,7 +807,7 @@ namespace Trp3Editor
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder name, ref int size);
         [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
 
-        static string ProcessPath(Process p)
+        static string WindowsProcessPath(Process p)
         {
             IntPtr h = OpenProcess(0x1000 /* QUERY_LIMITED_INFORMATION */, false, p.Id);
             if (h == IntPtr.Zero) return null;
@@ -747,23 +819,56 @@ namespace Trp3Editor
             finally { CloseHandle(h); }
         }
 
+        /// <summary>Where a process runs from, as far as it can be read: its path, or on Linux its command line (a Windows path under Wine).</summary>
+        static string UnixProcessWhere(Process p)
+        {
+            if (OperatingSystem.IsLinux())
+            {
+                try
+                {
+                    var cmd = File.ReadAllText("/proc/" + p.Id + "/cmdline").Replace('\0', ' ').Trim();
+                    if (cmd != "") return cmd;
+                }
+                catch { }
+                try { var t = new FileInfo("/proc/" + p.Id + "/exe").LinkTarget; if (!string.IsNullOrEmpty(t)) return t; } catch { }
+                return null;
+            }
+            try { return p.MainModule?.FileName; } catch { return null; }
+        }
+
+        static bool WowLike(string name)
+        {
+            if (name.StartsWith("wowthing", StringComparison.OrdinalIgnoreCase)) return false;
+            if (name.StartsWith("wow", StringComparison.OrdinalIgnoreCase))
+                return OperatingSystem.IsWindows() || !name.StartsWith("wowup", StringComparison.OrdinalIgnoreCase);
+            return !OperatingSystem.IsWindows() && name.StartsWith("World of Warcraft", StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>
         /// True if a WoW client from this flavor folder is running. A WoW-like process whose path
         /// cannot be read counts as running (safer: no writing).
         /// </summary>
         public static bool IsRunning(string flavorDir)
         {
-            var prefix = Path.GetFullPath(flavorDir).TrimEnd('\\') + "\\";
+            var full = Path.GetFullPath(flavorDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var flavor = Path.GetFileName(full);
+            // Wine: the game's path is a Windows path such as C:\Program Files (x86)\World of Warcraft\_retail_\Wow.exe
+            var inFlavor = new Regex("(^|[\\\\/])" + Regex.Escape(flavor) + "[\\\\/]", RegexOptions.IgnoreCase);
             foreach (var p in Process.GetProcesses())
             {
                 try
                 {
-                    var n = p.ProcessName;
-                    bool wowLike = n.StartsWith("wow", StringComparison.OrdinalIgnoreCase) && !n.StartsWith("wowthing", StringComparison.OrdinalIgnoreCase);
-                    if (!wowLike) continue;
-                    var path = ProcessPath(p);
-                    if (path == null) return true;
-                    if (path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
+                    if (!WowLike(p.ProcessName)) continue;
+                    if (OperatingSystem.IsWindows())
+                    {
+                        var path = WindowsProcessPath(p);
+                        if (path == null) return true;
+                        if (path.StartsWith(full + "\\", StringComparison.OrdinalIgnoreCase)) return true;
+                        continue;
+                    }
+                    var where = UnixProcessWhere(p);
+                    if (where == null) return true;
+                    if (where.StartsWith(full + "/", StringComparison.Ordinal) || inFlavor.IsMatch(where)) return true;
                 }
                 catch { }
                 finally { p.Dispose(); }

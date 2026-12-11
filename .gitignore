@@ -3,3 +3,5 @@ dist/
 testdata/
 TRP3 Editor data/
 *.bak
+bin/
+obj/
