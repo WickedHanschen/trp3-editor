@@ -33,6 +33,7 @@ Write your character, not a wall of text in a tiny window.
 - **Shares like the add-on does.** Import and export use Total RP 3's own format, so a profile can go straight into the game.
 - **Portable.** One file, nothing to install (not even .NET): runs from any folder or a USB stick.
 - **Private.** Your profiles never leave your computer.
+- **Tells you when there's a new version.** The version is shown next to the title, and a notice appears when a newer release is out.
 
 ## Features
 
@@ -70,7 +71,7 @@ Private notes and companion links are never exported.
 
 ### Themes
 
-Parchment, Leather and gold, Arcane, and one theme for each World of Warcraft class in the class colour. Every theme comes in a light and a dark version.
+Parchment, Leather and gold, Arcane, and one theme for each World of Warcraft class in the class colour. Every theme comes in a light and a dark version: the sun and moon button in the top bar switches between them.
 
 ## Screenshots
 
@@ -150,13 +151,16 @@ Settings and the icon cache are kept in a `TRP3 Editor data` folder next to the 
 You can open the app and edit, but saving is blocked until that game version is closed. Other versions aren't affected: you can save your Forever profiles while Retail is running.
 
 **Does it send my profiles anywhere?**
-No. Everything stays on your computer. The only thing downloaded is icon previews, from Wowhead's image server (`wow.zamimg.com`).
+No. Everything stays on your computer. The editor only downloads icon previews, from Wowhead's image server (`wow.zamimg.com`), and asks GitHub whether a newer version exists (you can turn that off in **Settings**).
 
 **Why isn't my character in "Characters and profiles"?**
 Total RP 3 only knows a character once it has logged in with the add-on enabled. Log in once with that character, then come back.
 
 **Can I move my profiles to another PC?**
 Yes. Use **Export all profiles** on one computer and **Import profiles** on the other.
+
+**How do I update?**
+When a newer version is out, a notice at the top offers the download. Download it, close the editor and replace the old file or app: your settings and profiles stay. See [Updating](#updating).
 
 **Is the interface only in English?**
 For now, yes.
