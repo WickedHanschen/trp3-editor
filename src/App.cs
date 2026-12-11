@@ -73,6 +73,9 @@ namespace Trp3Editor
                 Dispatcher.UIThread.UnhandledException += (s, e) =>
                 {
                     e.Handled = true;
+                    // the details go to error.log in the app data folder, for a bug report
+                    try { File.AppendAllText(Path.Combine(Settings.BaseDir, "error.log"), DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + typeof(App).Assembly.GetName().Version + Environment.NewLine + e.Exception + Environment.NewLine + Environment.NewLine); } catch { }
+                    Console.Error.WriteLine(e.Exception);
                     _ = Ui.Alert(w, "Unexpected error (this operation did not write any file):\n\n" + e.Exception.Message, "err");
                 };
             }
@@ -184,12 +187,14 @@ namespace Trp3Editor
             var left = new StackPanel { Orientation = Orientation.Horizontal };
             left.Children.Add(new TextBlock { Text = "TRP3 Editor", FontFamily = Trp3Editor.Theme.Head, FontSize = 20, Foreground = Ui.Accent, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) });
             cbInstall = new ComboBox { Width = 190, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center }.Tip("Game version and account").Name("Game version and account");
-            cbInstall.SelectionChanged += (s, e) => { if (!suppress) OnInstallChanged(); };
+            // both lists are rebuilt when the window is redrawn: do that once the list has finished its own selection,
+            // never inside its SelectionChanged (Avalonia then fails with "Index was out of range")
+            cbInstall.SelectionChanged += (s, e) => { if (!suppress) Dispatcher.UIThread.Post(OnInstallChanged); };
             cbProfile = new ComboBox { Margin = new Thickness(0, 0, 8, 0), HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Center }.Tip("Profile").Name("Profile");
             cbProfile.SelectionChanged += (s, e) =>
             {
                 if (suppress) return;
-                if (cbProfile.SelectedItem is ComboBoxItem it) SelectProfile((Profile)it.Tag);
+                if (cbProfile.SelectedItem is ComboBoxItem it) Dispatcher.UIThread.Post(() => SelectProfile((Profile)it.Tag));
             };
             left.Children.Add(cbInstall);
             btnChars = Ui.Btn("Characters", () => SetProfileMode(false)).Tip("Character profiles");
@@ -904,7 +909,7 @@ namespace Trp3Editor
                     it.Val = tag.StartsWith("b:")
                         ? LNode.Make("ID", double.Parse(tag.Substring(2)), "V2", v2)
                         : LNode.Make("LT", t.Left, "LI", t.LeftIcon ?? "", "RT", t.Right, "RI", t.RightIcon ?? "", "V2", v2);
-                    Changed(true);
+                    UpdateDirty(); Dispatcher.UIThread.Post(() => Changed(true));   // redraw after the list has finished selecting
                 };
                 void Move(int d)
                 {
