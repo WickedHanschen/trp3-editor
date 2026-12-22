@@ -593,16 +593,24 @@ namespace Trp3Editor
                 if (wowOpen()) { r.Error = "wow_running"; return r; }
                 var bak = path + ".editor-" + DateTime.Now.ToString("yyyy-MM-dd_HHmmss") + ".bak";
                 for (int n = 2; File.Exists(bak); n++) bak = path + ".editor-" + DateTime.Now.ToString("yyyy-MM-dd_HHmmss") + "-" + n + ".bak";
-                File.WriteAllBytes(bak, cur.Bytes);
+                var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 var newBytes = Enc.GetBytes(newText);
-                File.WriteAllBytes(path, newBytes);
-                var check = File.ReadAllBytes(path);
-                if (!check.SequenceEqual(newBytes))
+                using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
-                    File.WriteAllBytes(path, cur.Bytes);
-                    throw new Bad("io", "the file read back does not match: the previous content was restored");
+                    try { stream.Write(newBytes); stream.Flush(true); }
+                    catch { stream.Dispose(); File.Delete(tmp); throw; }
                 }
-                r.Validation = Lua.Validate(EncStrict.GetString(check)).Summary;
+                try
+                {
+                    if (!File.ReadAllBytes(tmp).SequenceEqual(newBytes))
+                        throw new Bad("io", "temporary file verification failed");
+                    if (wowOpen()) { r.Error = "wow_running"; return r; }
+                    if (!File.ReadAllBytes(path).SequenceEqual(cur.Bytes))
+                    { r.Error = "changed"; return r; }
+                    File.Replace(tmp, path, bak);
+                }
+                finally { if (File.Exists(tmp)) File.Delete(tmp); }
+                r.Validation = v.Summary;
                 r.Backup = System.IO.Path.GetFileName(bak);
                 r.Ok = true;
                 return r;

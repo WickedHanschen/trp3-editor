@@ -20,7 +20,11 @@ namespace Trp3Editor
             var rulesPath = a.Length > 2 ? a[2] : null; var iconPath = a.Length > 3 ? a[3] : null; var flavor = a.Length > 4 ? a[4] : "_retail_";
             Directory.CreateDirectory(work);
             var f = Path.Combine(work, "totalRP3.lua");
-            foreach (var old in Directory.GetFiles(work)) File.Delete(old);
+            if (Directory.EnumerateFileSystemEntries(work).Any())
+            {
+                Console.Error.WriteLine("SelfTest requires an empty work directory.");
+                return 2;
+            }
             File.Copy(src, f);
             var origBytes = File.ReadAllBytes(f);
 
@@ -70,6 +74,17 @@ namespace Trp3Editor
             var e3 = TrpFile.BuildEdits(sf2.Profiles);
             var r3 = TrpFile.Save(f, sf2.Mtime, e3, false, () => true);
             Ok(!r3.Ok && r3.Error == "wow_running", "WoW aperto → rifiutato (" + r3.Error + ")");
+            var race = Path.Combine(work, "race.lua");
+            File.Copy(f, race);
+            int calls = 0;
+            var raceResult = TrpFile.Save(race, sf2.Mtime, e3, true, () =>
+            {
+                if (++calls == 2) File.AppendAllText(race, Lua.NL);
+                return false;
+            });
+            Ok(!raceResult.Ok && raceResult.Error == "changed" &&
+                File.ReadAllText(race) == sf2.Text + Lua.NL, "preserve a concurrent edit");
+            Ok(!Directory.EnumerateFiles(work, "*.tmp").Any(), "temporary file removed");
             var r4 = TrpFile.Save(f, sf2.Mtime - 1, e3, false, () => false);
             Ok(!r4.Ok && r4.Error == "changed", "file cambiato su disco → richiesta di conferma (" + r4.Error + ")");
             var e5 = new List<Edit> { new Edit { Kind = "block", ProfileId = target.Id, Key = "character", Orig = e3[0].Orig + "x", Text = e3[0].Text, P = p3 } };
