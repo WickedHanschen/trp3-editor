@@ -2,7 +2,7 @@
 
 All notable changes to **TRP3 Editor** are documented in this file.
 
-## [2.0.3] - Unreleased
+## [2.0.3] - 2026-12-22
 
 ### Fixed
 - The editor now writes and verifies a temporary file before replacing your SavedVariables file and keeping the previous version as a backup.
